@@ -1,4 +1,22 @@
 # PT USB to CAN DL
+## OBD2 Branch
+Generic OBD2 mode: obd2_scanner.h, obd2_request.h and obd2_vehicles.h, hooked into USBtoCAN_Datalogger.ino and the CLI.
+It discovers the supported PIDs, polls them paced by the vehicle's replies, and optionally asks for up to 6 PIDs per request.
+It also includes the built-in IONIQ5 and BOLT profiles.
+New CLI commands: OBD2 ON/OFF/MODE/VEHICLES/PIDS/SELECT/DESELECT/SUPPORTED/MULTI, plus CAN and CAN TEST for controller diagnostics.
+Docs and tooling: OBD2_PID_SELECTION.md, new README sections, and the two OBDb scripts. The firmware doesn't use any of these.
+Tests: the OBD2 request and scanner tests, and the generator test.
+Changes to existing behaviour
+
+The Logging menu item has a third state: red is stopped, green is logging, and cyan is logging with OBD2 polling. The recording LED is cyan while polling.
+LED 4 also goes red when the CAN controller reports error-passive or bus-off.
+The menu closes after 15 s idle, and a long press of Button 1 also opens it.
+CAN TEST now uses the controller's internal loopback, so it needs no transceiver or bus.
+.gitignore now ignores notes, and the README LED and menu text is updated to match.
+OBD2 polling is off by default (EEPROM byte 66). With it off, logging, SLCAN, SD handling and filters behave as on main, apart from the menu and LED changes above.
+
+obd2_request.h matches the committed version, so there is nothing uncommitted. I compared the two branches by diff only and haven't re-flashed main to compare the menu and LED behaviour on the device.
+## USBtoCAN-DL
 The PT Motorsport USB to CAN Data Logger is a three in one device for use in CANbus systems to view CAN messages with SLCAN, Log CAN messages to SD Card and provide RTC information for use in logs and also make avalibale on the CANbus.
 
 Thank you for your interest in another PT Motorsport Open Source Project! We're so glad you're here and looking forward to seeing what you can do! Make sure you tag us @ptmotorsportau to show off your creations!
