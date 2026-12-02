@@ -1,5 +1,5 @@
 # PT USB to CAN DL
-## OBD2 Branch
+## OBD2 Branch Differences
 Generic OBD2 mode: obd2_scanner.h, obd2_request.h and obd2_vehicles.h, hooked into USBtoCAN_Datalogger.ino and the CLI.
 It discovers the supported PIDs, polls them paced by the vehicle's replies, and optionally asks for up to 6 PIDs per request.
 It also includes the built-in IONIQ5 and BOLT profiles.
