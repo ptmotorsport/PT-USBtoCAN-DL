@@ -225,7 +225,10 @@ void R7FA4M1_CAN::setFilterId_Extended(size_t const mailbox, uint32_t const id)
 
 int R7FA4M1_CAN::enableInternalLoopback()
 {
-  if(fsp_err_t const rc = R_CAN_ModeTransition(&_can_ctrl, CAN_OPERATION_MODE_NORMAL, CAN_TEST_MODE_LOOPBACK_EXTERNAL); rc != FSP_SUCCESS)
+  /* Internal loopback: frames never leave the controller, so it works without a powered
+   * transceiver or a bus (the CAN TEST command relies on this).
+   */
+  if(fsp_err_t const rc = R_CAN_ModeTransition(&_can_ctrl, CAN_OPERATION_MODE_NORMAL, CAN_TEST_MODE_LOOPBACK_INTERNAL); rc != FSP_SUCCESS)
     return -rc;
 
   return 1;

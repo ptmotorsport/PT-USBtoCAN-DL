@@ -14,6 +14,7 @@ constexpr int BUTTON1_PIN = 6;
 constexpr int BUTTON2_PIN = 7;
 constexpr unsigned long BUTTON_DEBOUNCE_MS = 30;
 constexpr unsigned long BUTTON_LONG_PRESS_MS = 1000;
+constexpr unsigned long MENU_IDLE_TIMEOUT_MS = 15000;
 constexpr int SD_CARD_DETECT_PIN = 8;
 constexpr int SD_CARD_PRESENT_LEVEL = LOW;
 constexpr bsp_io_port_pin_t VBATT_SENSE_PIN = BSP_IO_PORT_00_PIN_14;

@@ -32,6 +32,9 @@
 #include "slcan_bridge.h"
 #include "status_config.h"
 #include "sd_card_detect.h"
+#include "obd2_request.h"
+#include "obd2_scanner.h"
+#include "obd2_vehicles.h"
 #include <analog.h>
 // Keep FastLED after Arduino_CAN to avoid a conflicting min overload in CanMsg.h.
 #include <FastLED.h>
@@ -78,6 +81,7 @@ enum MenuItem { MENU_CAN_SPEED, MENU_TERMINATION, MENU_LOGGING, MENU_LOG_FORMAT,
 Button button1 = {StatusConfig::BUTTON1_PIN};
 Button button2 = {StatusConfig::BUTTON2_PIN};
 bool menuActive = false;
+unsigned long menuActivityMillis = 0;
 uint8_t menuSelection = MENU_CAN_SPEED;
 bool menuFormatError = false;
 
@@ -154,7 +158,27 @@ int blacklistIndex = whitelistIndex + NUM_ROWS*NUM_COLS;
 // White/blacklists interleave across bytes 4-59
 int terminationIndex = 64;
 const int logFormatIndex = 65;
+extern const int obd2Index = 66;
+// OBD2 mode (0 = generic, else 1-based Obd2::VEHICLE_PROFILES index) and the
+// generic-PID selection bitmask (1 bit per Obd2::DEFAULT_PIDS entry).
+extern const int obd2ModeIndex = 67;
+extern const int obd2PidMaskIndex = 68;
+// 1 = generic mode asks for up to six PIDs per request (Obd2::Scanner::setMulti).
+extern const int obd2MultiIndex = 69;
 LogFormat logFormat = LogFormat::Csv;
+bool obd2PollingEnabled = false;
+uint8_t obd2Mode = 0;
+Obd2::Poller obd2Poller;      // vehicle modes: fixed request list
+Obd2::Scanner obd2Scanner;    // generic mode: discover supported PIDs, then poll them
+// Bus diagnostics for the CAN and OBD2 SUPPORTED commands: were our requests
+// accepted by the controller, and did anything come back?
+uint32_t obd2RequestsSent = 0;
+uint32_t obd2RequestsRefused = 0;  // refused: the previous request is still unacknowledged
+uint32_t obd2RequestsWithdrawn = 0;  // nobody acknowledged them within OBD2_TX_TIMEOUT_MS, so they were taken back
+const uint32_t OBD2_TX_TIMEOUT_MS = 10;
+uint32_t obd2LastTransmitMillis = 0;
+uint32_t canFramesReceived = 0;
+uint32_t canLastReceivedId = 0;    // bit 31 set = 29-bit ID
 
 // CANSpeed variables
 byte CANSpeed;
@@ -207,6 +231,10 @@ void setup() {
   }
   listState = EEPROM.read(listStateIndex);
   logFormat = logFormatFromStorage(EEPROM.read(logFormatIndex));
+  obd2PollingEnabled = EEPROM.read(obd2Index) == 1;
+  obd2Mode = EEPROM.read(obd2ModeIndex);
+  if (obd2Mode != 0 && obd2Mode - 1 >= Obd2::VEHICLE_PROFILE_COUNT) obd2Mode = 0;
+  rebuildObd2Requests();
   EEPROM.update(fileCountIndex, fileCount);
   pinMode(StatusConfig::TERMINATION_CONTROL_PIN, OUTPUT);
   setTermination(EEPROM.read(terminationIndex) == 1);
@@ -357,6 +385,7 @@ void setup() {
 void loop() {
   serviceSD();
   logCAN();
+  serviceObd2Polling();
   if (savvyCAN) {
     slcanProcess();
   } else {
@@ -404,6 +433,13 @@ bool readVBATT() {
   return true;
 }
 
+// The driver never reports a frame that nobody acknowledges, but the controller's
+// own state does: error passive or bus off means our transmissions are not being
+// acknowledged (wrong CAN speed, wiring, no other node) or the bus is noisy.
+bool canControllerFaulted() {
+  return canReady && (R_CAN0->STR & (R_CAN0_STR_EPST_Msk | R_CAN0_STR_BOST_Msk));
+}
+
 void updateStatusLEDs() {
   const unsigned long now = millis();
   const bool cardPresent = isSDCardPresent();
@@ -412,8 +448,10 @@ void updateStatusLEDs() {
   const CRGB green(0, ledBrightness, 0);
   const CRGB blue(0, 0, ledBrightness);
   const CRGB white(ledBrightness, ledBrightness, ledBrightness);
+  const CRGB cyan(0, ledBrightness, ledBrightness);
+  const CRGB yellow(ledBrightness, ledBrightness, 0);
   int canErrorCode = 0;
-  const bool canFault = !canReady || CAN.isError(canErrorCode);
+  const bool canFault = !canReady || CAN.isError(canErrorCode) || canControllerFaulted();
   const bool receiving = canMessageReceived && now - lastCANReceiveMillis < StatusConfig::CANTIMEOUT;
   const bool recording = bufferIndex > 0 ||
       (logWriteCompleted && now - lastLogWriteMillis < StatusConfig::CANTIMEOUT);
@@ -431,7 +469,7 @@ void updateStatusLEDs() {
     } else if (menuSelection == MENU_TERMINATION) {
       pixels[terminationLED] = terminationEnabled ? green : red;
     } else if (menuSelection == MENU_LOGGING) {
-      pixels[recordingLED] = loggingEnabled ? green : red;
+      pixels[recordingLED] = !loggingEnabled ? red : obd2PollingEnabled ? cyan : green;
     } else if (menuSelection == MENU_LOG_FORMAT) {
       pixels[SDLED] = menuFormatError ? red : logFormat == LogFormat::Csv ? green : blue;
     }
@@ -441,7 +479,8 @@ void updateStatusLEDs() {
 
   pixels[SDLED] = !cardPresent ? off : sdReady ? green : red;
   pixels[recordingLED] = !cardPresent || !loggingEnabled || savvyCAN ? off :
-      (!sdReady || canFault || logBufferOverflow) ? red : recording ? green : white;
+      (!sdReady || canFault || logBufferOverflow) ? red :
+      obd2PollingEnabled ? cyan : recording ? green : white;
   pixels[errorLED] = canFault ? red : receiving ? green : blue;
   pixels[terminationLED] = terminationEnabled ? white : off;
   if (StatusConfig::TERMINATION_SENSE_PIN >= 0) {
@@ -486,7 +525,10 @@ void handleButtons() {
   if (savvyCAN) return;
   const ButtonEvent button1Event = readButton(button1);
   const ButtonEvent button2Event = readButton(button2);
-  if (button2Event == BUTTON_LONG) {
+  if (button1Event != BUTTON_NONE || button2Event != BUTTON_NONE) {
+    menuActivityMillis = millis();
+  }
+  if (button2Event == BUTTON_LONG || (!menuActive && button1Event == BUTTON_LONG)) {
     menuActive = !menuActive;
     menuSelection = MENU_CAN_SPEED;
     menuFormatError = false;
@@ -494,6 +536,11 @@ void handleButtons() {
     return;
   }
   if (!menuActive) {
+    return;
+  }
+  if (millis() - menuActivityMillis >= StatusConfig::MENU_IDLE_TIMEOUT_MS) {
+    menuActive = false;
+    updateStatusLEDs();
     return;
   }
   if (button1Event != BUTTON_NONE) {
@@ -510,10 +557,14 @@ void handleButtons() {
       EEPROM.update(terminationIndex, terminationEnabled);
       updateStatusLEDs();
     } else if (menuSelection == MENU_LOGGING) {
-      if (loggingEnabled) {
-        stopLogging();
-      } else {
+      if (!loggingEnabled) {
+        setObd2Polling(false);
         startLogging();
+      } else if (!obd2PollingEnabled) {
+        setObd2Polling(true);
+      } else {
+        setObd2Polling(false);
+        stopLogging();
       }
       updateStatusLEDs();
     } else if (menuSelection == MENU_LOG_FORMAT) {
@@ -639,6 +690,114 @@ bool sendBridgeCAN(uint32_t identifier, bool extended, uint8_t length, const uin
   if (!canReady || length > 8) return false;
   const CanMsg frame(extended ? CanExtendedId(identifier) : CanStandardId(identifier), length, data);
   return CAN.write(frame) > 0;
+}
+
+// A CAN controller retransmits an unacknowledged frame until somebody acknowledges it. For an OBD2
+// request that would flood a bus running at another speed (or one nobody is on) with the same
+// frame, so a request still pending OBD2_TX_TIMEOUT_MS after it was queued is withdrawn.
+void withdrawUnacknowledgedRequest() {
+  const uint8_t mailboxes[] = {0, 16};  // transmit mailboxes CAN.write() uses for 11-bit / 29-bit IDs
+  for (uint8_t mailbox : mailboxes) {
+    if (R_CAN0->MCTL_TX[mailbox] & R_CAN0_MCTL_TX_TRMREQ_Msk) {
+      R_CAN0->MCTL_TX[mailbox] = 0;  // writing 0 to TRMREQ asks the controller to abort
+      ++obd2RequestsWithdrawn;
+    }
+  }
+}
+
+// Requests the next OBD2 request in the cycle (see include/obd2_request.h
+// and include/obd2_vehicles.h) so the vehicle's responses appear on the bus
+// for normal CAN logging to capture.
+void serviceObd2Polling() {
+  if (!obd2PollingEnabled || savvyCAN || !canReady) return;
+  Obd2::Request request;
+  const uint32_t now = millis();
+  if (now - obd2LastTransmitMillis >= OBD2_TX_TIMEOUT_MS) withdrawUnacknowledgedRequest();
+  if (obd2Mode == 0 ? obd2Scanner.next(now, &request) : obd2Poller.next(now, &request)) {
+    if (sendBridgeCAN(request.id, request.id > 0x7FF, 8, request.data)) {
+      ++obd2RequestsSent;
+      obd2LastTransmitMillis = now;
+    } else {
+      ++obd2RequestsRefused;
+    }
+  }
+}
+
+void setObd2Polling(bool enabled) {
+  obd2PollingEnabled = enabled;
+  EEPROM.update(obd2Index, enabled ? 1 : 0);
+  obd2Poller.reset();
+  obd2Scanner.reset();
+  if (!enabled && canReady) withdrawUnacknowledgedRequest();
+}
+
+// Rebuilds the request source from the current mode: generic mode hands the
+// selected PIDs to the scanner; a vehicle mode points the poller straight at
+// its fixed (flash-resident) request list. Takes effect immediately.
+void rebuildObd2Requests() {
+  obd2Poller.setRequests(nullptr, 0);
+  if (obd2Mode == 0) {
+    // Generic mode: the selected PIDs are what the scanner prefers to poll
+    // once it has discovered what the vehicle supports.
+    const uint8_t mask = EEPROM.read(obd2PidMaskIndex);
+    uint8_t wanted[Obd2::DEFAULT_PID_COUNT];
+    size_t wantedCount = 0;
+    for (size_t i = 0; i < Obd2::DEFAULT_PID_COUNT; ++i) {
+      if (mask & (1 << i)) wanted[wantedCount++] = Obd2::DEFAULT_PIDS[i].pid;
+    }
+    obd2Scanner.setWanted(wanted, wantedCount);
+    obd2Scanner.setMulti(EEPROM.read(obd2MultiIndex) == 1);
+  } else if (obd2Mode - 1 < Obd2::VEHICLE_PROFILE_COUNT) {
+    const Obd2::VehicleProfile &profile = Obd2::VEHICLE_PROFILES[obd2Mode - 1];
+    obd2Poller.setRequests(profile.requests, profile.count);
+  }
+}
+
+// Switches between generic mode (0) and a built-in vehicle profile
+// (1-based Obd2::VEHICLE_PROFILES index), persisting the choice.
+bool setObd2Mode(uint8_t mode) {
+  if (mode != 0 && mode - 1 >= Obd2::VEHICLE_PROFILE_COUNT) return false;
+  obd2Mode = mode;
+  EEPROM.update(obd2ModeIndex, obd2Mode);
+  rebuildObd2Requests();
+  return true;
+}
+
+// Switches multi-PID requests (generic mode) on or off, persisting the choice.
+void setObd2Multi(bool on) {
+  EEPROM.update(obd2MultiIndex, on ? 1 : 0);
+  obd2Scanner.setMulti(on);
+}
+
+// Includes/excludes one generic PID (by Obd2::DEFAULT_PIDS index) from the
+// active request cycle; only affects polling while generic mode is active.
+void setObd2PidSelected(size_t pidIndex, bool selected) {
+  if (pidIndex >= Obd2::DEFAULT_PID_COUNT) return;
+  uint8_t mask = EEPROM.read(obd2PidMaskIndex);
+  if (selected) mask |= static_cast<uint8_t>(1 << pidIndex);
+  else mask &= static_cast<uint8_t>(~(1 << pidIndex));
+  EEPROM.update(obd2PidMaskIndex, mask);
+  if (obd2Mode == 0) rebuildObd2Requests();
+}
+
+// Minimal ISO-TP flow-control responder: when an ECU starts a multi-frame
+// OBD2/UDS response (First Frame, PCI high nibble 0x1) this immediately
+// sends a "continue to send" Flow Control frame so the ECU keeps sending
+// the remaining frames, which normal CAN logging then captures as-is.
+//
+// ponytail: stateless, no reassembly or per-ECU tracking (assumes at most
+// one multi-frame exchange in flight at a time) - this is a raw logger, not
+// a decoder. Upgrade path: track per-ECU state if overlapping multi-frame
+// requests become a problem.
+void serviceObd2FlowControl(const CanMsg &msg) {
+  if (!obd2PollingEnabled || savvyCAN || !canReady) return;
+  const uint32_t id = msg.isExtendedId() ? msg.getExtendedId() : msg.getStandardId();
+  if (obd2Mode == 0) obd2Scanner.onResponse(id, msg.data, msg.data_length, millis());  // knows both ID formats
+  if (id < Obd2::RESPONSE_ID_FIRST || id > Obd2::RESPONSE_ID_LAST) return;  // flow control below is 11-bit only
+  if (msg.data_length < 1 || (msg.data[0] & 0xF0) != 0x10) return;
+  const uint8_t flowControl[8] = {0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  sendBridgeCAN(id - 8, false, 8, flowControl);
+  obd2LastTransmitMillis = millis();  // the frame just queued gets its grace period too
 }
 
 void stopLogging() {
@@ -838,6 +997,9 @@ void logCAN(){
     if (drainingStoppedFrames) --stoppedFramesRemaining;
     lastCANReceiveMillis = millis();
     canMessageReceived = true;
+    ++canFramesReceived;
+    canLastReceivedId = MSG.isExtendedId() ? (MSG.getExtendedId() | 0x80000000u) : MSG.getStandardId();
+    serviceObd2FlowControl(MSG);
 
     bool filterPass = true;
     if(filterState == 1 && !savvyCAN){
