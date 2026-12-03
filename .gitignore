@@ -8,3 +8,6 @@
 __pycache__/
 *.py[cod]
 /bench-logs/
+
+# Local working notes (TODOs, external reference research) - not for GitHub.
+/notes/

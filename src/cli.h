@@ -21,6 +21,7 @@ private:
   void showConfig();
   void showRTCDiag();
   void showCANDiag();
+  void runCANSelfTest();
   void showSDDiag();
 
   // RTC utilities
@@ -38,6 +39,15 @@ private:
   void disableFilters();
   void enableWhitelist();
   void disableWhitelist();
+  void enableObd2();
+  void disableObd2();
+  void showObd2Pids();
+  void showObd2Supported();
+  void selectObd2Pid(const String &arg, bool selected);
+  void setObd2MultiCommand(String arg);
+  void showObd2Vehicles();
+  void setObd2ModeCommand(const String &arg);
+  void showObd2ModeCommand();
 
   // Filter list functions
   void readWhitelist();

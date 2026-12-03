@@ -11,6 +11,9 @@
 #include "slcan_protocol.h"
 #include "slcan_bridge.h"
 #include "usb_connection.h"
+#include "obd2_request.h"
+#include "obd2_scanner.h"
+#include "obd2_vehicles.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +80,16 @@ extern bool isSDCardPresent();
 extern bool loggingEnabled;
 extern uint32_t slcanDroppedFrames();
 extern void saveFilterRules(bool blacklist);
+extern bool obd2PollingEnabled;
+extern const int obd2Index;
+extern const int obd2ModeIndex;
+extern const int obd2PidMaskIndex;
+extern uint8_t obd2Mode;
+extern Obd2::Scanner obd2Scanner;
+extern void setObd2Polling(bool enabled);
+extern bool setObd2Mode(uint8_t mode);
+extern void setObd2PidSelected(size_t pidIndex, bool selected);
+extern void setObd2Multi(bool on);
 
 // EEPROM indices
 extern const int filterIndex;
@@ -130,6 +143,12 @@ extern const int BUFFER_SIZE;
 extern bool canReady;
 extern bool canMessageReceived;
 extern unsigned long lastCANReceiveMillis;
+extern bool canControllerFaulted();
+extern uint32_t obd2RequestsSent;
+extern uint32_t obd2RequestsRefused;
+extern uint32_t obd2RequestsWithdrawn;
+extern uint32_t canFramesReceived;
+extern uint32_t canLastReceivedId;
 extern int vbattRaw;
 extern float vbattVolts;
 extern bool vbattValid;
@@ -589,6 +608,10 @@ void CLIHandler::handleCommand(const String &line) {
     showCANDiag();
     return;
   }
+  if (cmd == "CAN TEST") {
+    runCANSelfTest();
+    return;
+  }
 
   // SET CAN SPEED
   if (cmd.startsWith("CANSPEED ")) {
@@ -614,6 +637,48 @@ void CLIHandler::handleCommand(const String &line) {
   }
   if (cmd == "WHITELIST OFF") {
     disableWhitelist();
+    return;
+  }
+
+  // ENABLE/DISABLE OBD2 PID POLLING
+  if (cmd == "OBD2 ON") {
+    enableObd2();
+    return;
+  }
+  if (cmd == "OBD2 OFF") {
+    disableObd2();
+    return;
+  }
+  if (cmd == "OBD2 PIDS") {
+    showObd2Pids();
+    return;
+  }
+  if (cmd == "OBD2 SUPPORTED") {
+    showObd2Supported();
+    return;
+  }
+  if (cmd.startsWith("OBD2 SELECT ")) {
+    selectObd2Pid(cmd.substring(12), true);
+    return;
+  }
+  if (cmd.startsWith("OBD2 DESELECT ")) {
+    selectObd2Pid(cmd.substring(14), false);
+    return;
+  }
+  if (cmd == "OBD2 MULTI" || cmd.startsWith("OBD2 MULTI ")) {
+    setObd2MultiCommand(cmd.substring(10));
+    return;
+  }
+  if (cmd == "OBD2 VEHICLES") {
+    showObd2Vehicles();
+    return;
+  }
+  if (cmd == "OBD2 MODE") {
+    showObd2ModeCommand();
+    return;
+  }
+  if (cmd.startsWith("OBD2 MODE ")) {
+    setObd2ModeCommand(cmd.substring(10));
     return;
   }
 
@@ -699,6 +764,7 @@ void CLIHandler::showHelp() {
 
   Serial.println("CAN BUS:");
   Serial.println("  CAN                 - Show CAN diagnostics");
+  Serial.println("  CAN TEST            - Loopback self-test of the CAN controller (sends 2 frames)");
   Serial.println("  CANSPEED <kbps>     - Set CAN speed (125/250/500/1000)");
   Serial.println();
 
@@ -708,6 +774,25 @@ void CLIHandler::showHelp() {
   Serial.println("  WHITELIST ON        - Use whitelist mode");
   Serial.println("  WHITELIST OFF       - Disable whitelist mode");
   Serial.println("  Filter flags and rule edits take effect immediately; no restart needed.");
+  Serial.println();
+
+  Serial.println("OBD2 POLLING:");
+  Serial.println("  OBD2 ON             - Start requesting PIDs for the active mode so the");
+  Serial.println("                        vehicle's responses are captured by normal CAN logging");
+  Serial.println("  OBD2 OFF            - Stop sending PID requests");
+  Serial.println("  OBD2 MODE           - Show current mode (GENERIC or a vehicle name)");
+  Serial.println("  OBD2 MODE GENERIC   - Use selectable standard Mode 01 PIDs");
+  Serial.println("  OBD2 MODE <vehicle> - Use a built-in vehicle-specific PID profile");
+  Serial.println("  OBD2 VEHICLES       - List built-in vehicle profiles");
+  Serial.println("  OBD2 PIDS           - List generic PIDs and selection state");
+  Serial.println("  OBD2 SUPPORTED      - Show PIDs the vehicle reported and what is being polled");
+  Serial.println("  OBD2 SELECT <1..N>  - Include a generic PID in the active request cycle");
+  Serial.println("  OBD2 DESELECT <1..N>- Exclude a generic PID from the active request cycle");
+  Serial.println("  OBD2 MULTI ON|OFF   - Ask for up to 6 PIDs per request: far faster. The replies are");
+  Serial.println("                        multi-frame; the vehicle is checked and refused automatically");
+  Serial.println("  Vehicle modes send a short fixed request list; generic mode sends only");
+  Serial.println("  the selected PIDs the vehicle says it supports, as fast as its ECUs answer.");
+  Serial.println("  Keep the active count small to protect logging rate.");
   Serial.println();
 
   Serial.println("WHITELIST MANAGEMENT:");
@@ -948,6 +1033,12 @@ void CLIHandler::showStatus() {
   Serial.print("SavvyCAN Mode:  ");
   Serial.println(savvyCAN ? "ACTIVE" : "INACTIVE");
 
+  Serial.print("OBD2 Polling:   ");
+  Serial.println(obd2PollingEnabled ? "ENABLED" : "DISABLED");
+
+  Serial.print("OBD2 Mode:      ");
+  Serial.println(obd2Mode == 0 ? "GENERIC" : Obd2::VEHICLE_PROFILES[obd2Mode - 1].name);
+
   Serial.print("File Count:     ");
   Serial.println(fileCount);
 
@@ -982,6 +1073,15 @@ void CLIHandler::showConfig() {
 
   Serial.print("Whitelist Mode:      ");
   Serial.println(EEPROM.read(listStateIndex) ? "YES" : "NO");
+
+  Serial.print("OBD2 Polling:        ");
+  Serial.println(EEPROM.read(obd2Index) == 1 ? "YES" : "NO");
+
+  Serial.print("OBD2 Mode:           ");
+  {
+    const uint8_t mode = EEPROM.read(obd2ModeIndex);
+    Serial.println(mode == 0 || mode - 1 >= Obd2::VEHICLE_PROFILE_COUNT ? "GENERIC" : Obd2::VEHICLE_PROFILES[mode - 1].name);
+  }
 
   Serial.print("File Count:          ");
   Serial.println(EEPROM.read(fileCountIndex));
@@ -1225,6 +1325,136 @@ void CLIHandler::disableWhitelist() {
   Serial.println("OK: Whitelist mode disabled");
 }
 
+void CLIHandler::enableObd2() {
+  setObd2Polling(true);
+  Serial.println(F("OK: OBD2 PID polling enabled; requests sent on 0x7DF"));
+}
+
+void CLIHandler::disableObd2() {
+  setObd2Polling(false);
+  Serial.println(F("OK: OBD2 PID polling disabled"));
+}
+
+void CLIHandler::showObd2Pids() {
+  const uint8_t mask = EEPROM.read(obd2PidMaskIndex);
+  Serial.println(F("Generic OBD2 PIDs (OBD2 SELECT/DESELECT <n>):"));
+  for (size_t i = 0; i < Obd2::DEFAULT_PID_COUNT; ++i) {
+    Serial.print(i + 1);
+    Serial.print(F(": "));
+    Serial.print(mask & (1 << i) ? F("[X] ") : F("[ ] "));
+    Serial.println(Obd2::DEFAULT_PIDS[i].name);
+  }
+}
+
+static const char *multiPidText() {
+  switch (obd2Scanner.multi()) {
+    case Obd2::Scanner::Multi::Off: return "off (one PID per request)";
+    case Obd2::Scanner::Multi::Probing: return "on, checking that the vehicle answers in full";
+    case Obd2::Scanner::Multi::Confirmed: return "on, the vehicle answers in full";
+    default: return "on, but the vehicle does not answer in full: one PID per request";
+  }
+}
+
+void CLIHandler::showObd2Supported() {
+  if (obd2Mode != 0) {
+    Serial.println(F("Vehicle mode sends a fixed request list; discovery runs in GENERIC mode only"));
+    return;
+  }
+  Serial.print(F("Discovery: "));
+  if (obd2Scanner.discovered()) {
+    Serial.println(obd2Scanner.extended() ? F("vehicle answered PID 00 (29-bit IDs)") :
+        F("vehicle answered PID 00 (11-bit IDs)"));
+  }
+  else if (obd2Scanner.polling()) Serial.println(F("no answer to PID 00; polling selected PIDs unfiltered"));
+  else Serial.println(F("searching (OBD2 ON, ignition on, CAN speed must match; 11-bit and 29-bit IDs tried in turn)"));
+  Serial.print(F("Supported PIDs:"));
+  bool any = false;
+  for (int pid = 1; pid <= 0xFF; ++pid) {
+    if (!obd2Scanner.supported(static_cast<uint8_t>(pid))) continue;
+    Serial.print(pid < 0x10 ? F(" 0") : F(" "));
+    Serial.print(pid, HEX);
+    any = true;
+  }
+  Serial.println(any ? F("") : F(" none yet"));
+  Serial.print(F("Polling:"));
+  for (size_t i = 0; i < obd2Scanner.pollCount(); ++i) {
+    Serial.print(obd2Scanner.pollPid(i) < 0x10 ? F(" 0") : F(" "));
+    Serial.print(obd2Scanner.pollPid(i), HEX);
+  }
+  Serial.println(obd2Scanner.pollCount() ? F("") : F(" none yet"));
+  Serial.print(F("Multi-PID: "));
+  Serial.println(multiPidText());
+  Serial.print(F("Bus: "));
+  Serial.print(obd2RequestsSent);
+  Serial.print(F(" requests sent, "));
+  Serial.print(obd2RequestsRefused);
+  Serial.print(F(" refused, "));
+  Serial.print(obd2RequestsWithdrawn);
+  Serial.print(F(" withdrawn, "));
+  Serial.print(canFramesReceived);
+  Serial.println(F(" frames received (CAN shows the controller's error counters)"));
+}
+
+void CLIHandler::setObd2MultiCommand(String arg) {
+  arg.trim();
+  if (arg == "ON" || arg == "OFF") {
+    setObd2Multi(arg == "ON");
+  } else if (arg.length() != 0) {
+    Serial.println(F("ERR: Use OBD2 MULTI ON|OFF"));
+    return;
+  }
+  Serial.print(F("Multi-PID requests: "));
+  Serial.println(multiPidText());
+}
+
+void CLIHandler::selectObd2Pid(const String &arg, bool selected) {
+  unsigned long index = 0;
+  if (!parseFilterNumber(arg.c_str(), 10, Obd2::DEFAULT_PID_COUNT, index) || index == 0) {
+    Serial.println(F("ERR: Use OBD2 SELECT/DESELECT <1..N> (see OBD2 PIDS)"));
+    return;
+  }
+  setObd2PidSelected(index - 1, selected);
+  Serial.println(selected ? F("OK: PID selected") : F("OK: PID deselected"));
+}
+
+void CLIHandler::showObd2Vehicles() {
+  Serial.println(F("Vehicle modes (OBD2 MODE <name>):"));
+  Serial.print(F("  GENERIC ("));
+  Serial.print(obd2Mode == 0 ? F("active") : F("inactive"));
+  Serial.println(F(") - selectable standard Mode 01 PIDs"));
+  for (size_t i = 0; i < Obd2::VEHICLE_PROFILE_COUNT; ++i) {
+    Serial.print(F("  "));
+    Serial.print(Obd2::VEHICLE_PROFILES[i].name);
+    Serial.print(F(" ("));
+    Serial.print(obd2Mode == i + 1 ? F("active") : F("inactive"));
+    Serial.print(F(") - "));
+    Serial.print(Obd2::VEHICLE_PROFILES[i].count);
+    Serial.println(F(" fixed requests"));
+  }
+}
+
+void CLIHandler::showObd2ModeCommand() {
+  Serial.print(F("OBD2 mode: "));
+  Serial.println(obd2Mode == 0 ? F("GENERIC") : Obd2::VEHICLE_PROFILES[obd2Mode - 1].name);
+}
+
+void CLIHandler::setObd2ModeCommand(const String &arg) {
+  if (arg == "GENERIC") {
+    setObd2Mode(0);
+    Serial.println(F("OK: OBD2 mode set to GENERIC"));
+    return;
+  }
+  for (size_t i = 0; i < Obd2::VEHICLE_PROFILE_COUNT; ++i) {
+    if (arg == Obd2::VEHICLE_PROFILES[i].name) {
+      setObd2Mode(static_cast<uint8_t>(i + 1));
+      Serial.print(F("OK: OBD2 mode set to "));
+      Serial.println(arg);
+      return;
+    }
+  }
+  Serial.println(F("ERR: Unknown vehicle mode; see OBD2 VEHICLES"));
+}
+
 void CLIHandler::readWhitelist() {
   writeWhitelist();
 }
@@ -1273,7 +1503,7 @@ void CLIHandler::resetFileCount() {
 void CLIHandler::showCANDiag() {
   Serial.println("\n========== CAN DIAGNOSTICS ==========\n");
   int errorCode = 0;
-  const bool error = CAN.isError(errorCode);
+  const bool error = CAN.isError(errorCode) || canControllerFaulted();
   Serial.print(F("CAN Bus Status: "));
   Serial.println(!canReady || error ? F("ERROR") : F("OK"));
   Serial.print(F("CAN error code: "));
@@ -1287,5 +1517,89 @@ void CLIHandler::showCANDiag() {
   Serial.print("Speed: ");
   Serial.print(CANSpeedArray[CANSpeed] / 1000);
   Serial.println(" kbps");
+  if (canReady) {
+    // Controller view of the bus (RA4M1 CAN0, read only). The driver never reports a frame nobody
+    // acknowledges, but these do: a transmit counter that climbs, or an ACK error, means nothing
+    // is acknowledging our frames (wrong speed, wiring, or no other node on the bus).
+    const uint16_t status = R_CAN0->STR;
+    Serial.print(F("Controller: "));
+    Serial.println(status & R_CAN0_STR_BOST_Msk ? F("BUS OFF") :
+        status & R_CAN0_STR_EPST_Msk ? F("ERROR PASSIVE") : F("error active"));
+    Serial.print(F("TEC/REC: "));
+    Serial.print(R_CAN0->TECR);
+    Serial.print('/');
+    Serial.println(R_CAN0->RECR);
+    const uint8_t errors = R_CAN0->ECSR;
+    Serial.print(F("Errors seen:"));
+    if (errors & R_CAN0_ECSR_AEF_Msk) Serial.print(F(" ack"));
+    if (errors & R_CAN0_ECSR_SEF_Msk) Serial.print(F(" stuff"));
+    if (errors & R_CAN0_ECSR_FEF_Msk) Serial.print(F(" form"));
+    if (errors & R_CAN0_ECSR_CEF_Msk) Serial.print(F(" crc"));
+    if (errors & (R_CAN0_ECSR_BE0F_Msk | R_CAN0_ECSR_BE1F_Msk)) Serial.print(F(" bit"));
+    Serial.println(errors & 0x3F ? F("") : F(" none"));
+  }
+  Serial.print(F("Frames received: "));
+  Serial.print(canFramesReceived);
+  if (canFramesReceived) {
+    Serial.print(F(" (last ID 0x"));
+    Serial.print(canLastReceivedId & 0x1FFFFFFF, HEX);
+    Serial.print(canLastReceivedId >> 31 ? F(", 29-bit)") : F(", 11-bit)"));
+  }
+  Serial.println();
+  Serial.print(F("OBD2 requests: "));
+  Serial.print(obd2RequestsSent);
+  Serial.print(F(" sent, "));
+  Serial.print(obd2RequestsRefused);
+  Serial.print(F(" refused, "));
+  Serial.print(obd2RequestsWithdrawn);
+  Serial.println(F(" withdrawn (nobody acknowledged them)"));
   Serial.println("\n====================================\n");
+}
+
+// Sends one request through the controller's own loopback (no bus needed) and checks it comes back.
+static const char *canLoopbackOnce(uint32_t id, bool extended) {
+  static const uint8_t payload[8] = {0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+  noInterrupts();
+  while (CAN.available()) CAN.read();
+  interrupts();
+  if (!sendBridgeCAN(id, extended, 8, payload)) return "FAIL (transmit refused)";
+  bool otherFrame = false;
+  for (const unsigned long started = millis(); millis() - started < 50;) {
+    noInterrupts();
+    if (!CAN.available()) {
+      interrupts();
+      continue;
+    }
+    const CanMsg frame = CAN.read();
+    interrupts();
+    if (frame.isExtendedId() == extended && (extended ? frame.getExtendedId() : frame.getStandardId()) == id &&
+        frame.data_length == 8 && memcmp(frame.data, payload, 8) == 0) {
+      return "PASS";
+    }
+    otherFrame = true;
+  }
+  return otherFrame ? "FAIL (a different frame came back)" : "FAIL (nothing received)";
+}
+
+// Proves both request formats the generic scanner sends can be transmitted and received.
+void CLIHandler::runCANSelfTest() {
+  if (!canReady || savvyCAN) {
+    Serial.println(F("ERR: CAN is not running (or SavvyCAN mode is active)"));
+    return;
+  }
+  if (CAN.enableInternalLoopback() < 0) {
+    Serial.println(F("ERR: could not enter loopback mode"));
+    return;
+  }
+  const char *standardResult = canLoopbackOnce(Obd2::REQUEST_ID, false);
+  const char *extendedResult = canLoopbackOnce(Obd2::REQUEST_ID_29, true);
+  CAN.disableInternalLoopback();
+  updateCANSpeed();  // reinitialise: clears the error counters the test left behind
+  noInterrupts();
+  while (CAN.available()) CAN.read();
+  interrupts();
+  Serial.print(F("11-bit request (0x7DF):      "));
+  Serial.println(standardResult);
+  Serial.print(F("29-bit request (0x18DB33F1): "));
+  Serial.println(extendedResult);
 }

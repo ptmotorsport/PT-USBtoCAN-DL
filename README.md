@@ -1,4 +1,22 @@
 # PT USB to CAN DL
+## OBD2 Branch Differences
+Generic OBD2 mode: obd2_scanner.h, obd2_request.h and obd2_vehicles.h, hooked into USBtoCAN_Datalogger.ino and the CLI.
+It discovers the supported PIDs, polls them paced by the vehicle's replies, and optionally asks for up to 6 PIDs per request.
+It also includes the built-in IONIQ5 and BOLT profiles.
+New CLI commands: OBD2 ON/OFF/MODE/VEHICLES/PIDS/SELECT/DESELECT/SUPPORTED/MULTI, plus CAN and CAN TEST for controller diagnostics.
+Docs and tooling: OBD2_PID_SELECTION.md, new README sections, and the two OBDb scripts. The firmware doesn't use any of these.
+Tests: the OBD2 request and scanner tests, and the generator test.
+Changes to existing behaviour
+
+The Logging menu item has a third state: red is stopped, green is logging, and cyan is logging with OBD2 polling. The recording LED is cyan while polling.
+LED 4 also goes red when the CAN controller reports error-passive or bus-off.
+The menu closes after 15 s idle, and a long press of Button 1 also opens it.
+CAN TEST now uses the controller's internal loopback, so it needs no transceiver or bus.
+.gitignore now ignores notes, and the README LED and menu text is updated to match.
+OBD2 polling is off by default (EEPROM byte 66). With it off, logging, SLCAN, SD handling and filters behave as on main, apart from the menu and LED changes above.
+
+obd2_request.h matches the committed version, so there is nothing uncommitted. I compared the two branches by diff only and haven't re-flashed main to compare the menu and LED behaviour on the device.
+## USBtoCAN-DL
 The PT Motorsport USB to CAN Data Logger is a three in one device for use in CANbus systems to view CAN messages with SLCAN, Log CAN messages to SD Card and provide RTC information for use in logs and also make avalibale on the CANbus.
 
 Thank you for your interest in another PT Motorsport Open Source Project! We're so glad you're here and looking forward to seeing what you can do! Make sure you tag us @ptmotorsportau to show off your creations!
@@ -38,12 +56,14 @@ The five WS2812-compatible LEDs use FastLED on pin D2 with GRB color order.
 | 1 | SD card | Off when no card is present; green when available, red when a present card is unavailable or failed |
 | 2 | Recording | Off when logging is disabled, no card is present, or in SavvyCAN mode; otherwise green while messages are queued or recently written, white when ready and idle, red for SD/CAN errors or buffer overflow |
 | 3 | CAN termination | White when the configured sense input is active, off otherwise |
-| 4 | CAN communications | Red on initialization or reported CAN error; green for recent received frames; blue when initialized without recent received frames |
+| 4 | CAN communications | Red on initialization, a reported CAN error, or while the CAN controller is error passive or bus off (nothing is acknowledging the logger's frames, usually a wrong CAN speed or wiring, or the bus is noisy); green for recent received frames; blue when initialized without recent received frames |
 | 5 | Power | Green when measured VBATT is greater than 6 V, blue otherwise; off if the ADC read fails |
 
 Settings are in [include/status_config.h](include/status_config.h). `CANTIMEOUT`
 defaults to 1000 ms. LEDs refresh every 500 ms, subject to SD operation delays.
-CAN errors remain indicated until CAN is reinitialized, for example with `CANSPEED`.
+Reported CAN errors remain indicated until CAN is reinitialized, for example with
+`CANSPEED`; the error passive / bus off indication follows the controller and
+clears by itself once it recovers. `CAN` shows the controller's error counters.
 Receive activity refers to frames delivered by the controller, so hardware filters
 can exclude traffic from this indication.
 
@@ -74,13 +94,29 @@ White currently means ready and waiting for those frames, not a configured trigg
 
 ## Button Menu
 
-Hold Button 2 for one second to enter or leave the menu. Press Button 1 to
+Hold either button for one second to enter the menu; hold Button 2 to leave it
+(it also exits after 15 seconds without a button press). Press Button 1 to
 scroll through CAN speed, termination, logging, then SD log format. Non-selected LEDs are amber;
 the selected item's LED displays its setting. Press Button 2 briefly to change it.
 
+| Menu item (in order) | LED that shows it | Colours |
+|---|---|---|
+| CAN speed | LED 4 (error) | red = 125 kbps, blue = 250 kbps, white = 500 kbps, green = 1000 kbps |
+| Termination | LED 3 | green = on, red = off |
+| Logging | LED 2 (recording) | red = stopped, green = normal logging, cyan = OBD2 logging |
+| SD log format | LED 1 (SD) | green = CSV, blue = binary, red = switch failed |
+
+On the Logging menu item, Button 2 cycles: stopped (red) -> normal logging
+(green) -> OBD2 polling (cyan) -> stopped (red). OBD2 uses the currently saved
+OBD2 mode and PID selection (`OBD2 MODE` / `OBD2 SELECT` in the CLI). LED 5
+remains the vehicle-power indicator and is not changed by OBD2 polling.
+Outside the menu, LED 2 remains cyan while OBD2 polling is enabled;
+cyan does not indicate an ECU response, and the existing flashing/logging behavior remains
+unchanged. Pressing Button 1 on the last item wraps back to CAN speed.
+
 The menu indications take priority over card presence: non-selected LEDs remain
-amber even without a card. On the logging item, LED 2 is **green for enabled**
-and **red for disabled**, regardless of card presence. Outside the menu, the
+amber even without a card. In the Logging menu item, LED 2 is red when stopped,
+green for normal CAN logging, and cyan for OBD2 polling. Outside the menu, the
 recording LED is off when logging is disabled, even with a card inserted.
 Disabling stops accepting new log frames, drains the queue, syncs and closes the
 file using the same graceful-stop path as `LOG STOP`. Wait for the menu LED to
@@ -433,17 +469,180 @@ list exists. New lists occupy EEPROM bytes 96-121 and 160-185, separate from the
 legacy data and termination setting. Interrupted saves invalidate that list's
 new-format marker; EEPROM storage is not a transactional database.
 
+## OBD2 PID Polling
+
+`OBD2 ON` starts an extra logging mode that actively requests vehicle data
+instead of only passively recording whatever is already on the bus. Two kinds
+of request mode are supported, selected with `OBD2 MODE`:
+
+- **Generic** (default): behaves like a scan tool plugged into an unknown
+  ISO 15765-4 (CAN) vehicle. On `OBD2 ON` it first discovers what the
+  vehicle supports: a SAE J1979 Mode 01 broadcast on `0x7DF` asking for PID
+  `00` (and `20`, `40` ... `E0` while the vehicle says more maps exist), with
+  the answers from all ECUs on `0x7E8`-`0x7EF` combined. Vehicles that use
+  29-bit addressing (request `0x18DB33F1`, replies `0x18DAF1xx`) are found
+  too: unanswered attempts take turns between the two formats and the first
+  reply fixes the format. It then cycles through the selected PIDs that the
+  vehicle reported as supported (PIDs it did not list are never requested; RPM,
+  vehicle speed, coolant temperature, throttle position, intake air
+  temperature, MAF rate, intake manifold pressure and timing advance are the
+  selectable ones). The polling is paced by the vehicle: the next request goes
+  out once the ECUs have answered the last one, at most every 20 ms (about 50
+  requests a second shared by the selected PIDs), and every 100 ms if nobody
+  answers. `OBD2 MULTI ON` makes each request ask for up to six PIDs at once
+  (SAE J1979), which multiplies the PID rate. The reply is then an ISO-TP
+  multi-frame message: the logger answers the first frame with flow control and
+  logs the first and consecutive frames as the raw frames they are, so decode
+  the log with ISO-TP reassembly (`41`, then each PID and its value). The first
+  requests are a probe: if no ECU returns every PID asked for, in full, three
+  times running, the logger drops back to one PID per request by itself
+  (`OBD2 SUPPORTED` shows which). It is off by default, saved in EEPROM byte 69,
+  and only used with 11-bit IDs. If the vehicle supports none of those (an EV has no RPM)
+  it polls the first supported PIDs instead, and if it never answers PID `00`
+  (some aftermarket ECUs) the selected PIDs are polled unfiltered, once. That
+  unfiltered poll also runs while a sleeping vehicle has not woken up yet; the
+  moment the vehicle answers it, PID `00` is asked again (once), so PIDs the
+  vehicle does not support drop out of the cycle (each would cost a full reply
+  timeout every time round). If nothing answers for 5 seconds (ignition off,
+  cable out) discovery restarts.
+  A silent vehicle is never given up on: the OBD-II port stays powered with
+  the ignition off, so the logger normally starts before the vehicle's bus
+  wakes up. PID `00` is asked again about every 0.65 s (11-bit and 29-bit in
+  turn) for as long as nobody answers, so the vehicle is found about a second
+  after it wakes up.
+  `OBD2 SUPPORTED` shows what was discovered and what is being polled. `OBD2 PIDS`
+  lists the selectable PIDs; `OBD2 SELECT <1..8>` / `OBD2 DESELECT <1..8>`
+  toggle one in or out. Selection is a single EEPROM bitmask byte (byte 68, see
+  below) and takes effect immediately. The CAN speed must match the vehicle
+  (most ISO 15765-4 vehicles use 500 kbps): transmitting at the wrong speed
+  disturbs the bus, so a request that nobody acknowledges within 10 ms is
+  withdrawn instead of being retransmitted forever (the CAN default), which
+  would flood a bus running at another speed.
+- **Vehicle**: a small built-in, fixed list of manufacturer-specific UDS Mode
+  22 (`ReadDataByIdentifier`) requests sent to physically-addressed ECUs
+  (e.g. `0x7E4`), for vehicles whose useful data isn't exposed over generic
+  Mode 01 (common on EVs - battery current/voltage/SOC/temperatures). `OBD2
+  VEHICLES` lists the built-in profiles; `OBD2 MODE <name>` switches to one,
+  `OBD2 MODE GENERIC` switches back. Vehicle profiles are not individually
+  selectable - they're already a short, fixed list (see `include/obd2_vehicles.h`)
+  chosen to stay well within the active-request cap below.
+
+Generic mode is the main feature. Anything beyond these two modes - vehicle-specific
+PIDs for more vehicles from the OBDb community database, an export of PID
+definitions so a logger can map CAN messages to vehicle values, uploading vehicle
+profiles - is planning only, written up in [OBD2_PID_SELECTION.md](OBD2_PID_SELECTION.md).
+
+`OBD2 OFF` stops sending requests. `OBD2 MODE` (no argument) shows which mode
+is active. Enabled/disabled state is saved to EEPROM byte 66, the active mode
+to byte 67, and the generic PID selection bitmask to byte 68; all persist
+across reboots. `STATUS` and `CONFIG` report polling state and active mode.
+
+Regardless of mode, no more than `Obd2::MAX_ACTIVE_REQUESTS` (16) requests are
+ever cycled at once, so switching modes or selecting PIDs can't make OBD2
+polling crowd out normal CAN logging bandwidth - this is a hard cap in
+`include/obd2_request.h`, not just a convention.
+
+Responding ECUs reply on `0x7E8`-`0x7EF`; these frames are not treated
+specially for logging - they pass through the same logging path, filters and
+queue as any other received frame, so enable logging and check
+`FILTERS`/`WL`/`BL` rules if those IDs need to reach the log. Some vehicle-mode
+responses span multiple CAN frames (ISO 15765-2 multi-frame); while OBD2
+polling is enabled, a minimal flow-control responder automatically replies to
+a First Frame so the ECU keeps sending the rest, but those frames are **not
+reassembled on-device** - they're logged as the individual raw frames they are
+for offline decoding, consistent with this firmware being a logger, not a
+decoder. Polling only runs while a normal CAN session is active: it is
+suspended while in SLCAN/adapter mode and does nothing if CAN is not
+initialized. Some vehicles may not respond to functional (broadcast)
+addressing for every generic PID.
+
+### Testing generic mode in a vehicle
+
+1. Set the CAN speed to match the vehicle before enabling OBD2: `CANSPEED 500`
+   for most ISO 15765-4 vehicles, or the CAN speed item in the button menu.
+   The logger cannot detect the speed itself and a wrong speed disturbs the bus.
+2. Leave CAN termination off (LED 3 off, or red in the menu): the vehicle's bus
+   is already terminated.
+3. Plug into the OBD-II port. It is powered with the ignition off, so the
+   logger starts first and keeps asking until the vehicle wakes up: turn the
+   ignition on whenever you like. LED 4 is red while the CAN controller is
+   error passive (nothing is acknowledging the logger's frames: the vehicle
+   is asleep, or the CAN speed or wiring is wrong) and turns green once
+   frames arrive.
+4. Enable OBD2: set the Logging menu item to cyan, or `OBD2 MODE GENERIC` then
+   `OBD2 ON`. `STATUS` must show `CAN Filtering: DISABLED` (or the rules must
+   allow `0x7E8`-`0x7EF`), otherwise the replies never reach the log.
+5. `OBD2 SUPPORTED` should say `vehicle answered PID 00` (and which ID format)
+   within a second and list the supported PIDs and the ones being polled.
+   `no answer to PID 00` means nothing replied; run `CAN`. A rising `TEC`,
+   `Errors seen: ack` and requests `withdrawn` mean nothing acknowledged the
+   logger's frames (wrong speed, wiring). A clean controller with requests
+   sent but no frames received means the bus accepted them and the vehicle did
+   not answer (ignition off, a gateway that has to be woken, or a protocol
+   other than ISO 15765-4 CAN). `Frames received` and `last ID` show whatever
+   did come back.
+6. Only the replies are logged; the `0x7DF` requests the logger sends are not.
+   SLCAN mode suspends polling.
+7. Turn OBD2 off (`OBD2 OFF`, or the Logging menu item) or unplug the logger
+   when leaving the vehicle. A silent vehicle is asked every 0.65 s for as long
+   as OBD2 is on, which can keep some vehicles' networks awake and drain the
+   battery.
+
+`CAN TEST` is a loopback self-test of the controller and driver for both
+request formats; it needs no bus and does not exercise the transceiver or the
+wiring.
+
+### Selecting PIDs, and adding more
+
+The selectable PIDs are the table `DEFAULT_PIDS` in `include/obd2_request.h`;
+`OBD2 SELECT/DESELECT <n>` toggles the nth entry (saved as a bitmask in EEPROM
+byte 68, so the table holds at most 8 entries). To add or swap a PID, edit that
+table (PID, name, value size in bytes), keep the order stable, then run the OBD2
+tests and a full build. The steps, a table of standard PIDs with their sizes and
+formulas, and the planned extras (any PID instead of eight, per-PID polling rates)
+are in [OBD2_PID_SELECTION.md](OBD2_PID_SELECTION.md).
+
+### Vehicle signal definitions (OBDb)
+
+`scripts/fetch_obdb.py` downloads the community [OBDb](https://github.com/OBDb)
+signal definitions (about 890 makes and models: request headers, Mode 22/21
+commands and how to scale the replies) into `notes/obdb`, which is gitignored.
+The data is licensed CC BY-SA 4.0 and its maintainers ask to be contacted
+before a product ships with it, so it is not committed to this repository.
+
+`scripts/obdb_pid_reference.py` turns that download into a per-vehicle PID
+reference (`notes/obdb_pids/INDEX.md`, one page per vehicle: which request returns
+which vehicle values) and a JSON export of which CAN message carries which vehicle
+value (`notes/obdb_pids/json/`), both also gitignored. Each technician generates
+their own copy. The export format, how to decode it, and the licence and contact
+steps are in [OBD2_PID_SELECTION.md](OBD2_PID_SELECTION.md).
+
+Choosing a vehicle from this data and uploading its protocol to the logger,
+replacing the fixed profiles in `include/obd2_vehicles.h`, is planned but not
+implemented. Each OBDb command gives the request header (`hdr`), the response
+header (`rax`), the service and identifier (`cmd`) and how to scale each signal
+in the reply (`fmt`), which is what an uploaded profile would need.
+
+Vehicle signal definitions from the OBDb (https://github.com/OBDb), by OBDb
+contributors, licensed under CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/).
+
+
+
 ## Regression Tests
 
 Native C++11 tests in `test/` cover CSV and binary batching, filename creation,
 format persistence, receive flow, ring ordering/overflow, numeric filter
 matching, bounded console output, SLCAN parsing/formatting, mocked USB/CAN
-bridge lifecycle and SD card reinsertion settling.
+bridge lifecycle, SD card reinsertion settling, OBD2 PID request framing and
+polling cadence, and generic-mode discovery with its steady retries for a silent vehicle.
 Compile each `*_test.cpp` independently with
 `g++ -std=c++11 -Wall -Wextra -Werror -Iinclude`; the USB connection test also
 requires `-Itest/support`, and the bridge test additionally links
 `src/slcan_bridge.cpp` with `-Itest/support -Iinclude -Isrc`. Run the binary
 converter tests with `python -m unittest discover -s test -p binary_log_converter_test.py`.
+The OBDb PID reference generator has its own:
+`python -m unittest discover -s test -p obdb_pid_reference_test.py`.
 These tests do not establish hardware throughput or loss-free capture.
 
 Removing a card during writes can corrupt its filesystem or lose data. Automatic
