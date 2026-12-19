@@ -1,0 +1,78 @@
+name: Build and Release Firmware
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing firmware tag to release
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Validate release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - name: Read release notes from tag
+        id: release_notes
+        run: |
+          delimiter="NOTES_$(openssl rand -hex 16)"
+          {
+            echo "notes<<$delimiter"
+            git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware
+        run: platformio run -e uno_r4_minima
+
+      - name: Rename binary with version tag
+        run: |
+          binary=".pio/build/uno_r4_minima/firmware.bin"
+          if [[ ! -s "$binary" ]]; then
+            echo "::error::Expected firmware binary at $binary"
+            exit 1
+          fi
+          cp -- "$binary" "PT-USB2CAN-DL-${RELEASE_TAG}.bin"
+          echo "BIN_NAME=PT-USB2CAN-DL-${RELEASE_TAG}.bin" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: PT Motorsport USB2CAN-DL Firmware ${{ env.RELEASE_TAG }}
+          body: |
+            ## PT Motorsport USB2CAN-DL Firmware ${{ env.RELEASE_TAG }}
+
+            ${{ steps.release_notes.outputs.notes }}
+
+            ### Firmware image
+            The attached `.bin` is built for the Arduino Uno R4 Minima from this tag.
+          files: ${{ env.BIN_NAME }}
+          draft: false
+          prerelease: false

@@ -643,6 +643,14 @@ so note how it was connected. The firmware does not measure the power source or
 SD supply voltage. Check the SD socket's 3.3V rail during startup for slow rise,
 dips or ripple, along with common ground, SPI signal levels and decoupling.
 
+## Prebuilt Firmware Releases
+
+Pushing a `vMAJOR.MINOR.PATCH` tag builds the default `uno_r4_minima` firmware
+with GitHub Actions and publishes a GitHub Release with a versioned `.bin`
+firmware image. Release notes are taken from the annotated tag message. To build
+an existing tag, run **Build and Release Firmware** from the Actions page and
+enter its tag name.
+
 ## Licence
 Copyright (c) 2026 - PT Motorsport AU Pty Ltd
 
