@@ -1,7 +1,9 @@
 #pragma once
 
 #include <Arduino.h>
+#ifndef PRODUCT_USB_CAN
 #include <RTC.h>
+#endif
 
 // CLI command handler
 class CLIHandler {
@@ -19,11 +21,16 @@ private:
   void showHelp();
   void showStatus();
   void showConfig();
+#ifndef PRODUCT_USB_CAN
   void showRTCDiag();
+#endif
   void showCANDiag();
   void runCANSelfTest();
+#ifndef PRODUCT_USB_CAN
   void showSDDiag();
+#endif
 
+#ifndef PRODUCT_USB_CAN
   // RTC utilities
   String detectRTCClockSource();
   String detectSOSCStatus();
@@ -31,6 +38,7 @@ private:
   // RTC functions
   void setRTCTime(const String &arg);
   void syncRTCDateTime(const String &arg);
+#endif
 
   // CAN functions
   void setCANSpeed(const String &arg);
@@ -39,6 +47,7 @@ private:
   void disableFilters();
   void enableWhitelist();
   void disableWhitelist();
+#ifndef PRODUCT_USB_CAN
   void enableObd2();
   void disableObd2();
   void showObd2Pids();
@@ -48,6 +57,7 @@ private:
   void showObd2Vehicles();
   void setObd2ModeCommand(const String &arg);
   void showObd2ModeCommand();
+#endif
 
   // Filter list functions
   void readWhitelist();
@@ -59,7 +69,9 @@ private:
 
   // SavvyCAN mode
   void toggleSavvyCAN();
+#ifndef PRODUCT_USB_CAN
   void resetFileCount();
+#endif
 
   // Configuration print
   void printBanner();

@@ -1,19 +1,25 @@
 #include "cli.h"
 #include <EEPROM.h>
+#ifndef PRODUCT_USB_CAN
 #include <SdFat.h>
 #include <SPI.h>
+#endif
 #include <Arduino_CAN.h>
 #include "status_config.h"
 #include "bounded_console.h"
+#ifndef PRODUCT_USB_CAN
 #include "timing_stats.h"
 #include "log_format.h"
+#endif
 #include "can_filter.h"
 #include "slcan_protocol.h"
 #include "slcan_bridge.h"
 #include "usb_connection.h"
+#ifndef PRODUCT_USB_CAN
 #include "obd2_request.h"
 #include "obd2_scanner.h"
 #include "obd2_vehicles.h"
+#endif
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,8 +65,10 @@ extern boolean savvyCAN;
 extern byte filterState;
 extern byte listState;
 extern byte CANSpeed;
+#ifndef PRODUCT_USB_CAN
 extern int fileCount;
 extern RTCTime currentTime;
+#endif
 extern int fileNum;
 
 extern const byte NUM_CHARS;
@@ -72,14 +80,17 @@ extern FilterRule blacklistRules[5];
 extern void updateCANSpeed();
 extern void clearFilters();
 extern void enterBridgeMode();
+#ifndef PRODUCT_USB_CAN
 extern void stopLogging();
 extern void startLogging();
 extern FormatChangeResult setLogFormat(LogFormat requested);
 extern LogFormat logFormat;
 extern bool isSDCardPresent();
 extern bool loggingEnabled;
+#endif
 extern uint32_t slcanDroppedFrames();
 extern void saveFilterRules(bool blacklist);
+#ifndef PRODUCT_USB_CAN
 extern bool obd2PollingEnabled;
 extern const int obd2Index;
 extern const int obd2ModeIndex;
@@ -90,13 +101,17 @@ extern void setObd2Polling(bool enabled);
 extern bool setObd2Mode(uint8_t mode);
 extern void setObd2PidSelected(size_t pidIndex, bool selected);
 extern void setObd2Multi(bool on);
+#endif
 
 // EEPROM indices
 extern const int filterIndex;
+#ifndef PRODUCT_USB_CAN
 extern const int fileCountIndex;
+#endif
 extern const int CANSpeedIndex;
 extern const int listStateIndex;
 
+#ifndef PRODUCT_USB_CAN
 extern const int CHIP_SELECT;
 extern SdFat sd;
 extern FsFile dataFile;
@@ -140,21 +155,28 @@ extern uint8_t sdLastErrorData;
 extern const char *sdLastFailure;
 extern int bufferIndex;
 extern const int BUFFER_SIZE;
+#endif
 extern bool canReady;
 extern bool canMessageReceived;
+extern bool terminationEnabled;
 extern unsigned long lastCANReceiveMillis;
 extern bool canControllerFaulted();
+#ifndef PRODUCT_USB_CAN
 extern uint32_t obd2RequestsSent;
 extern uint32_t obd2RequestsRefused;
 extern uint32_t obd2RequestsWithdrawn;
+#endif
 extern uint32_t canFramesReceived;
 extern uint32_t canLastReceivedId;
+#ifndef PRODUCT_USB_CAN
 extern int vbattRaw;
 extern float vbattVolts;
 extern bool vbattValid;
+#endif
 
 namespace {
 
+#ifndef PRODUCT_USB_CAN
 enum class SDExportMode { Idle, List, Get };
 SDExportMode sdExportMode = SDExportMode::Idle;
 FsFile sdExportFile;
@@ -295,6 +317,7 @@ void serviceSDExport(bool connected) {
   Serial.write(encoded, 2 * count + 2);
   sdExportRemaining -= count;
 }
+#endif
 
 bool parseFilterNumber(const char *text, int base, unsigned long maximum,
                        unsigned long &value) {
@@ -372,6 +395,7 @@ void showFilterRules(const char *name, const FilterRule (&rules)[5]) {
 // CAN speed array
 extern const int CANSpeedArray[4];
 
+#ifndef PRODUCT_USB_CAN
 // Function to detect SOSC (subclock oscillator) status from hardware registers
 String CLIHandler::detectSOSCStatus() {
   // System register base on RA4M1
@@ -454,6 +478,7 @@ String CLIHandler::detectRTCClockSource() {
 
   return result;
 }
+#endif
 
 CLIHandler::CLIHandler() {}
 
@@ -502,15 +527,19 @@ String CLIHandler::readLine() {
 void CLIHandler::process() {
   const bool connected = static_cast<bool>(Serial);
   if (savvyCAN) {
+#ifndef PRODUCT_USB_CAN
     if (sdExportMode != SDExportMode::Idle) endSDExport();
+#endif
     Serial.discard();
     return;
   }
   Serial.drain();
+#ifndef PRODUCT_USB_CAN
   if (sdExportMode != SDExportMode::Idle) {
     serviceSDExport(connected);
     return;
   }
+#endif
   if (!connected || Serial.pending()) return;
   if (bridgeReturnReportPending) {
     bridgeReturnReportPending = false;
@@ -536,6 +565,7 @@ void CLIHandler::handleCommand(const String &line) {
   cmd.toUpperCase();
   cmd.trim();
 
+#ifndef PRODUCT_USB_CAN
   if (cmd == "LOG STOP") {
     stopLogging();
     Serial.println(sdReady ? F("OK: Logging stopped; queued rows drained and file closed") :
@@ -570,6 +600,7 @@ void CLIHandler::handleCommand(const String &line) {
       Serial.println(F("OK: Log format saved; recording may pause during transition"));
     return;
   }
+#endif
 
   // HELP
   if (cmd == "HELP") {
@@ -589,6 +620,7 @@ void CLIHandler::handleCommand(const String &line) {
     return;
   }
 
+#ifndef PRODUCT_USB_CAN
   // RTC DIAGNOSTICS
   if (cmd.startsWith("RTC")) {
     if (cmd == "RTC") {
@@ -602,6 +634,7 @@ void CLIHandler::handleCommand(const String &line) {
     }
     return;
   }
+#endif
 
   // CAN DIAGNOSTICS
   if (cmd == "CAN") {
@@ -620,6 +653,7 @@ void CLIHandler::handleCommand(const String &line) {
     return;
   }
 
+#ifndef PRODUCT_USB_CAN
   // ENABLE/DISABLE FILTERS
   if (cmd == "FILTERS ON") {
     enableFilters();
@@ -681,7 +715,6 @@ void CLIHandler::handleCommand(const String &line) {
     setObd2ModeCommand(cmd.substring(10));
     return;
   }
-
   // WHITELIST COMMANDS
   if (cmd == "WL READ") {
     readWhitelist();
@@ -717,6 +750,7 @@ void CLIHandler::handleCommand(const String &line) {
     editFilterRule(cmd.substring(2), blacklistRules);
     return;
   }
+#endif
 
   // SAVVYCAN MODE
   if (cmd == "SAVVYCAN") {
@@ -724,6 +758,7 @@ void CLIHandler::handleCommand(const String &line) {
     return;
   }
 
+#ifndef PRODUCT_USB_CAN
   // RESET FILE COUNT
   if (cmd == "FILE RESET") {
     resetFileCount();
@@ -743,11 +778,31 @@ void CLIHandler::handleCommand(const String &line) {
     showSDDiag();
     return;
   }
+#endif
 
   Serial.println("ERR: Unknown command. Type HELP for available commands.");
 }
 
 void CLIHandler::showHelp() {
+#ifdef PRODUCT_USB_CAN
+  Serial.println("\n========== AVAILABLE COMMANDS ==========\n");
+  Serial.println("SYSTEM:");
+  Serial.println("  HELP                - Show this help message");
+  Serial.println("  STATUS              - Show CAN and configuration status");
+  Serial.println("  CONFIG              - Show saved CAN configuration");
+  Serial.println();
+
+  Serial.println("CAN BUS:");
+  Serial.println("  CAN                 - Show CAN diagnostics");
+  Serial.println("  CAN TEST            - Loopback self-test of the CAN controller (sends 2 frames)");
+  Serial.println("  CANSPEED <kbps>     - Set CAN speed (125/250/500/1000)");
+  Serial.println();
+
+  Serial.println("SLCAN:");
+  Serial.println("  SAVVYCAN            - Toggle SavvyCAN mode");
+  Serial.println("  SLCAN connection commands also enter the SLCAN bridge directly");
+  Serial.println("\n=========================================\n");
+#else
   Serial.println("\n========== AVAILABLE COMMANDS ==========\n");
 
   Serial.println("SYSTEM:");
@@ -820,8 +875,10 @@ void CLIHandler::showHelp() {
   Serial.println();
 
   Serial.println("=========================================\n");
+#endif
 }
 
+#ifndef PRODUCT_USB_CAN
 static void printTiming(const char *label, const TimingStats &stats) {
   Serial.print(label);
   Serial.print(F(": calls="));
@@ -1014,34 +1071,48 @@ void CLIHandler::showSDDiag() {
   Serial.println(F("SD supply voltage is not measured by this report."));
   Serial.println(F("\n====================================\n"));
 }
+#endif
 
 void CLIHandler::showStatus() {
   Serial.println("\n========== DEVICE STATUS ==========\n");
+#ifndef PRODUCT_USB_CAN
   Serial.print(F("Log format:     "));
   Serial.println(logFormat == LogFormat::Binary ? F("BINARY") : F("CSV"));
+#endif
 
   Serial.print("CAN Speed:      ");
   Serial.print(CANSpeedArray[CANSpeed] / 1000);
   Serial.println(" kbps");
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("CAN Filtering:  ");
   Serial.println(filterState ? "ENABLED" : "DISABLED");
 
   Serial.print("Whitelist Mode: ");
   Serial.println(listState ? "ENABLED" : "DISABLED");
+#endif
 
   Serial.print("SavvyCAN Mode:  ");
   Serial.println(savvyCAN ? "ACTIVE" : "INACTIVE");
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("OBD2 Polling:   ");
   Serial.println(obd2PollingEnabled ? "ENABLED" : "DISABLED");
 
   Serial.print("OBD2 Mode:      ");
   Serial.println(obd2Mode == 0 ? "GENERIC" : Obd2::VEHICLE_PROFILES[obd2Mode - 1].name);
+#endif
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("File Count:     ");
   Serial.println(fileCount);
+#endif
 
+#ifdef PRODUCT_USB_CAN
+  Serial.print(F("Termination:           "));
+  Serial.println(terminationEnabled ? F("ON") : F("OFF"));
+  Serial.println(F("Power LED:             BLUE (running; supply not measured)"));
+#else
   Serial.print(F("Termination LED input: "));
   Serial.println(StatusConfig::TERMINATION_SENSE_PIN >= 0 ? F("CONFIGURED") : F("UNCONFIGURED (LED off)"));
     Serial.print(F("VBATT (A0/P014):       "));
@@ -1056,24 +1127,30 @@ void CLIHandler::showStatus() {
     Serial.println(!vbattValid ? F("UNKNOWN (LED off)") : vbattVolts > StatusConfig::VEHICLE_POWER_THRESHOLD_VOLTS ?
       F("VEHICLE (>6 V)") : F("USB (VBATT <=6 V inferred)"));
   Serial.println(F("Recording trigger:     Filtered CAN frames (no parameter trigger configured)"));
+#endif
   Serial.println();
 }
 
 void CLIHandler::showConfig() {
   Serial.println("\n========== CURRENT CONFIGURATION ==========\n");
+#ifndef PRODUCT_USB_CAN
   Serial.print(F("Log format:          "));
   Serial.println(logFormat == LogFormat::Binary ? F("BINARY") : F("CSV"));
+#endif
 
   Serial.print("CAN Speed (EEPROM):  ");
   Serial.print(CANSpeedArray[EEPROM.read(CANSpeedIndex)] / 1000);
   Serial.println(" kbps");
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("Filtering Enabled:   ");
   Serial.println(EEPROM.read(filterIndex) ? "YES" : "NO");
 
   Serial.print("Whitelist Mode:      ");
   Serial.println(EEPROM.read(listStateIndex) ? "YES" : "NO");
+#endif
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("OBD2 Polling:        ");
   Serial.println(EEPROM.read(obd2Index) == 1 ? "YES" : "NO");
 
@@ -1082,13 +1159,17 @@ void CLIHandler::showConfig() {
     const uint8_t mode = EEPROM.read(obd2ModeIndex);
     Serial.println(mode == 0 || mode - 1 >= Obd2::VEHICLE_PROFILE_COUNT ? "GENERIC" : Obd2::VEHICLE_PROFILES[mode - 1].name);
   }
+#endif
 
+#ifndef PRODUCT_USB_CAN
   Serial.print("File Count:          ");
   Serial.println(EEPROM.read(fileCountIndex));
+#endif
 
   Serial.println("\n===========================================\n");
 }
 
+#ifndef PRODUCT_USB_CAN
 void CLIHandler::showRTCDiag() {
   Serial.println("\n========== RTC DIAGNOSTICS ==========\n");
 
@@ -1276,6 +1357,7 @@ void CLIHandler::syncRTCDateTime(const String &arg) {
     Serial.println("ERR: Failed to sync RTC");
   }
 }
+#endif
 
 void CLIHandler::setCANSpeed(const String &arg) {
   int speed = arg.toInt();
@@ -1325,6 +1407,7 @@ void CLIHandler::disableWhitelist() {
   Serial.println("OK: Whitelist mode disabled");
 }
 
+#ifndef PRODUCT_USB_CAN
 void CLIHandler::enableObd2() {
   setObd2Polling(true);
   Serial.println(F("OK: OBD2 PID polling enabled; requests sent on 0x7DF"));
@@ -1454,6 +1537,7 @@ void CLIHandler::setObd2ModeCommand(const String &arg) {
   }
   Serial.println(F("ERR: Unknown vehicle mode; see OBD2 VEHICLES"));
 }
+#endif
 
 void CLIHandler::readWhitelist() {
   writeWhitelist();
@@ -1487,6 +1571,7 @@ void CLIHandler::toggleSavvyCAN() {
   enterBridgeMode();
 }
 
+#ifndef PRODUCT_USB_CAN
 void CLIHandler::resetFileCount() {
   const bool resume = loggingEnabled;
   stopLogging();
@@ -1499,6 +1584,7 @@ void CLIHandler::resetFileCount() {
   if (resume) startLogging();
   Serial.println("OK: File count reset to 1");
 }
+#endif
 
 void CLIHandler::showCANDiag() {
   Serial.println("\n========== CAN DIAGNOSTICS ==========\n");
@@ -1546,6 +1632,7 @@ void CLIHandler::showCANDiag() {
     Serial.print(canLastReceivedId >> 31 ? F(", 29-bit)") : F(", 11-bit)"));
   }
   Serial.println();
+#ifndef PRODUCT_USB_CAN
   Serial.print(F("OBD2 requests: "));
   Serial.print(obd2RequestsSent);
   Serial.print(F(" sent, "));
@@ -1553,6 +1640,7 @@ void CLIHandler::showCANDiag() {
   Serial.print(F(" refused, "));
   Serial.print(obd2RequestsWithdrawn);
   Serial.println(F(" withdrawn (nobody acknowledged them)"));
+#endif
   Serial.println("\n====================================\n");
 }
 
@@ -1581,7 +1669,7 @@ static const char *canLoopbackOnce(uint32_t id, bool extended) {
   return otherFrame ? "FAIL (a different frame came back)" : "FAIL (nothing received)";
 }
 
-// Proves both request formats the generic scanner sends can be transmitted and received.
+// Proves standard and extended CAN frames can be transmitted and received.
 void CLIHandler::runCANSelfTest() {
   if (!canReady || savvyCAN) {
     Serial.println(F("ERR: CAN is not running (or SavvyCAN mode is active)"));
@@ -1591,8 +1679,8 @@ void CLIHandler::runCANSelfTest() {
     Serial.println(F("ERR: could not enter loopback mode"));
     return;
   }
-  const char *standardResult = canLoopbackOnce(Obd2::REQUEST_ID, false);
-  const char *extendedResult = canLoopbackOnce(Obd2::REQUEST_ID_29, true);
+  const char *standardResult = canLoopbackOnce(0x7DF, false);
+  const char *extendedResult = canLoopbackOnce(0x18DB33F1, true);
   CAN.disableInternalLoopback();
   updateCANSpeed();  // reinitialise: clears the error counters the test left behind
   noInterrupts();

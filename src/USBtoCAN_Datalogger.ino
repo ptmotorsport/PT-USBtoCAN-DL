@@ -11,40 +11,55 @@
  */
 
 // Enable external 32.768kHz crystal for RTC accuracy
+#ifndef PRODUCT_USB_CAN
 #define RTC_CLOCK_SOURCE RTC_CLOCK_SOURCE_SUBCLK
+#endif
 
 #include <Arduino_CAN.h>
 #include <EEPROM.h>
+#ifndef PRODUCT_USB_CAN
 #include <SdFat.h>
 #include <RTC.h>
 #include <SPI.h>
+#endif
 #include "cli.h"
+#ifndef PRODUCT_USB_CAN
 #include "log_record.h"
 #include "log_policy.h"
 #include "frame_queue.h"
 #include "csv_batch.h"
 #include "binary_log.h"
-#include "log_format.h"
 #include "log_file_creation.h"
 #include "receive_flow.h"
 #include "timing_stats.h"
-#include "can_filter.h"
-#include "slcan_bridge.h"
-#include "status_config.h"
 #include "sd_card_detect.h"
 #include "obd2_request.h"
 #include "obd2_scanner.h"
 #include "obd2_vehicles.h"
+#endif
+#include "log_format.h"
+#include "can_filter.h"
+#include "slcan_bridge.h"
+#include "status_config.h"
+#include "debounced_press.h"
+#ifndef PRODUCT_USB_CAN
 #include <analog.h>
+#endif
 // Keep FastLED after Arduino_CAN to avoid a conflicting min overload in CanMsg.h.
 #include <FastLED.h>
 
 // Status LED variables
+#ifdef PRODUCT_USB_CAN
+int pwrLED = 2;
+int terminationLED = 0;
+int errorLED = 4;
+#else
 int pwrLED = 4;
 int recordingLED = 1;
 int terminationLED = 2;
 int errorLED = 3;
 int SDLED = 0;
+#endif
 const uint8_t ledPin = 2;
 const int numLEDs = 5;
 const unsigned long ledDelay = 500;
@@ -59,15 +74,20 @@ unsigned long lastCANReceiveMillis = 0;
 bool logWriteCompleted = false;
 unsigned long lastLogWriteMillis = 0;
 bool logBufferOverflow = false;
+#ifndef PRODUCT_USB_CAN
 int vbattRaw = 0;
 float vbattVolts = 0.0f;
 ADC_Container vbattADC(0, nullptr);
 bool vbattADCReady = false;
 bool vbattValid = false;
+#endif
 bool booting = true;
 bool terminationEnabled = false;
 
 // Button menu variables
+#ifdef PRODUCT_USB_CAN
+DebouncedPress terminationButton;
+#else
 struct Button {
   uint8_t pin;
   bool rawPressed;
@@ -78,12 +98,14 @@ struct Button {
 };
 enum ButtonEvent { BUTTON_NONE, BUTTON_SHORT, BUTTON_LONG };
 enum MenuItem { MENU_CAN_SPEED, MENU_TERMINATION, MENU_LOGGING, MENU_LOG_FORMAT, MENU_ITEM_COUNT };
+ButtonEvent readButton(Button &button);
 Button button1 = {StatusConfig::BUTTON1_PIN};
 Button button2 = {StatusConfig::BUTTON2_PIN};
 bool menuActive = false;
 unsigned long menuActivityMillis = 0;
 uint8_t menuSelection = MENU_CAN_SPEED;
 bool menuFormatError = false;
+#endif
 
 // CAN filter variables
 static uint32_t const CAN_FILTER_MASK_STANDARD = 0x1FFC0000;
@@ -106,11 +128,14 @@ FilterRule whitelistRules[5];
 FilterRule blacklistRules[5];
 
 // Timer variables
+#ifndef PRODUCT_USB_CAN
 RTCTime currentTime;
+#endif
 unsigned long currentMillis = 0;
 unsigned long previousMillis = 0;
 
 // SD card variables
+#ifndef PRODUCT_USB_CAN
 SdFat sd;
 int fileCount;
 FsFile dataFile;
@@ -147,6 +172,7 @@ cid_t sdCardIdentity;
 bool sdCardIdentityValid = false;
 const unsigned long SD_HEALTH_INTERVAL_MS = 1000;
 const unsigned long SD_RUNTIME_RETRY_MS = 2000;
+#endif
 
 // EEPROM variables
 int filterIndex = 0;
@@ -157,6 +183,7 @@ int whitelistIndex = 4;
 int blacklistIndex = whitelistIndex + NUM_ROWS*NUM_COLS;
 // White/blacklists interleave across bytes 4-59
 int terminationIndex = 64;
+#ifndef PRODUCT_USB_CAN
 const int logFormatIndex = 65;
 extern const int obd2Index = 66;
 // OBD2 mode (0 = generic, else 1-based Obd2::VEHICLE_PROFILES index) and the
@@ -177,6 +204,7 @@ uint32_t obd2RequestsRefused = 0;  // refused: the previous request is still una
 uint32_t obd2RequestsWithdrawn = 0;  // nobody acknowledged them within OBD2_TX_TIMEOUT_MS, so they were taken back
 const uint32_t OBD2_TX_TIMEOUT_MS = 10;
 uint32_t obd2LastTransmitMillis = 0;
+#endif
 uint32_t canFramesReceived = 0;
 uint32_t canLastReceivedId = 0;    // bit 31 set = 29-bit ID
 
@@ -185,6 +213,7 @@ byte CANSpeed;
 int CANSpeedArray[4] = {125000, 250000, 500000, 1000000};
 
 // SD buffer variables
+#ifndef PRODUCT_USB_CAN
 int bufferIndex = 0;
 extern const int BUFFER_SIZE = 288;
 FrameQueue<BUFFER_SIZE> logQueue;
@@ -213,6 +242,7 @@ TimingStats sdNameCheckTiming;
 TimingStats sdHeaderTiming;
 bool loggingEnabled = true;
 bool loggingBeforeBridge = true;
+#endif
 
 void setup() {
   FastLED.addLeds<WS2812, ledPin, GRB>(pixels, numLEDs);
@@ -221,14 +251,17 @@ void setup() {
   FastLED.show();
 
   // Read & update values from the EEPROM
+#ifndef PRODUCT_USB_CAN
   filterState = EEPROM.read(filterIndex);
   fileCount = EEPROM.read(fileCountIndex) + 1;
+#endif
   CANSpeed = EEPROM.read(CANSpeedIndex);
   // Default to 1000 kbps (index 3) if EEPROM is uninitialized (0xFF)
   if (CANSpeed > 3) {
     CANSpeed = 3;  // 1000 kbps
     EEPROM.update(CANSpeedIndex, CANSpeed);
   }
+#ifndef PRODUCT_USB_CAN
   listState = EEPROM.read(listStateIndex);
   logFormat = logFormatFromStorage(EEPROM.read(logFormatIndex));
   obd2PollingEnabled = EEPROM.read(obd2Index) == 1;
@@ -236,16 +269,20 @@ void setup() {
   if (obd2Mode != 0 && obd2Mode - 1 >= Obd2::VEHICLE_PROFILE_COUNT) obd2Mode = 0;
   rebuildObd2Requests();
   EEPROM.update(fileCountIndex, fileCount);
+#endif
   pinMode(StatusConfig::TERMINATION_CONTROL_PIN, OUTPUT);
   setTermination(EEPROM.read(terminationIndex) == 1);
   pinMode(StatusConfig::BUTTON1_PIN, INPUT_PULLUP);
+#ifndef PRODUCT_USB_CAN
   pinMode(StatusConfig::BUTTON2_PIN, INPUT_PULLUP);
   pinMode(StatusConfig::SD_CARD_DETECT_PIN, INPUT_PULLUP);
+#endif
 
   // Initialize Serial early for diagnostics
   Serial.begin(115200);
   delay(500);  // Give serial time to initialize
 
+#ifndef PRODUCT_USB_CAN
   // CRITICAL: Initialize external 32.768kHz subclock oscillator BEFORE RTC.begin()
   // According to RA4M1 hardware manual, need to:
   // 1. Configure SOMCR while SOSC is stopped
@@ -307,6 +344,7 @@ void setup() {
   // Start the 'real time' clock + Serial, CAN, & SD communication
   // RTC.begin() will now use the configured SUBCLK source (if RTC.cpp has SUBCLK enabled)
   RTC.begin();
+#endif
 
   cli.begin();
   CAN.clearError();
@@ -315,6 +353,7 @@ void setup() {
   if (StatusConfig::TERMINATION_SENSE_PIN >= 0) {
     pinMode(StatusConfig::TERMINATION_SENSE_PIN, INPUT);
   }
+#ifndef PRODUCT_USB_CAN
   pinPeripheral(StatusConfig::VBATT_SENSE_PIN, IOPORT_CFG_ANALOG_ENABLE);
   vbattADC.cfg.resolution = ADC_RESOLUTION_12_BIT;
   vbattADC.cfg.mode = ADC_MODE_SINGLE_SCAN;
@@ -369,12 +408,15 @@ void setup() {
     }
   }
   sdLastServiceMillis = millis();
+#endif
 
+#ifndef PRODUCT_USB_CAN
   // Update white/blacklist from EEPROM
   updateList(whitelist, whitelistIndex);
   updateList(blacklist, blacklistIndex);
   loadLegacyRules();
   loadSavedFilterRules();
+#endif
 
   // Update filter states from EEPROM
   clearFilters();
@@ -383,9 +425,13 @@ void setup() {
 }
 
 void loop() {
+#ifndef PRODUCT_USB_CAN
   serviceSD();
+#endif
   logCAN();
+#ifndef PRODUCT_USB_CAN
   serviceObd2Polling();
+#endif
   if (savvyCAN) {
     slcanProcess();
   } else {
@@ -394,14 +440,18 @@ void loop() {
   static bool wasBridge = false;
   if (wasBridge && !savvyCAN) {
     canReady = CAN.begin(CANSpeedArray[CANSpeed]);
+#ifndef PRODUCT_USB_CAN
     loggingEnabled = loggingBeforeBridge;
     sdLastSyncMillis = millis();
+#endif
   }
   wasBridge = savvyCAN;
   logCAN();
+#ifndef PRODUCT_USB_CAN
   if (!savvyCAN) {
     flushBufferToSD();
   }
+#endif
   currentMillis = millis();
   handleButtons();
 
@@ -413,6 +463,7 @@ void loop() {
 
 }
 
+#ifndef PRODUCT_USB_CAN
 bool readVBATT() {
   if (!vbattADCReady || R_ADC_ScanStart(&vbattADC.ctrl) != FSP_SUCCESS) {
     return false;
@@ -432,6 +483,7 @@ bool readVBATT() {
   vbattVolts = vbattRaw * StatusConfig::VBATT_VOLTS_PER_COUNT;
   return true;
 }
+#endif
 
 // The driver never reports a frame that nobody acknowledges, but the controller's
 // own state does: error passive or bus off means our transmissions are not being
@@ -442,21 +494,28 @@ bool canControllerFaulted() {
 
 void updateStatusLEDs() {
   const unsigned long now = millis();
+#ifndef PRODUCT_USB_CAN
   const bool cardPresent = isSDCardPresent();
+#endif
   const CRGB off(0, 0, 0);
   const CRGB red(ledBrightness, 0, 0);
   const CRGB green(0, ledBrightness, 0);
   const CRGB blue(0, 0, ledBrightness);
   const CRGB white(ledBrightness, ledBrightness, ledBrightness);
+#ifndef PRODUCT_USB_CAN
   const CRGB cyan(0, ledBrightness, ledBrightness);
   const CRGB yellow(ledBrightness, ledBrightness, 0);
+#endif
   int canErrorCode = 0;
   const bool canFault = !canReady || CAN.isError(canErrorCode) || canControllerFaulted();
   const bool receiving = canMessageReceived && now - lastCANReceiveMillis < StatusConfig::CANTIMEOUT;
+#ifndef PRODUCT_USB_CAN
   const bool recording = bufferIndex > 0 ||
       (logWriteCompleted && now - lastLogWriteMillis < StatusConfig::CANTIMEOUT);
   vbattValid = readVBATT();
+#endif
 
+#ifndef PRODUCT_USB_CAN
   if (menuActive) {
     const CRGB amber(ledBrightness / 2, ledBrightness / 6, 0);
     // Selected LED shows the current value: CAN 125k red, 250k blue, 500k white, 1000k green
@@ -481,14 +540,22 @@ void updateStatusLEDs() {
   pixels[recordingLED] = !cardPresent || !loggingEnabled || savvyCAN ? off :
       (!sdReady || canFault || logBufferOverflow) ? red :
       obd2PollingEnabled ? cyan : recording ? green : white;
+#else
+  pixels[1] = off;
+  pixels[3] = off;
+#endif
   pixels[errorLED] = canFault ? red : receiving ? green : blue;
   pixels[terminationLED] = terminationEnabled ? white : off;
   if (StatusConfig::TERMINATION_SENSE_PIN >= 0) {
     pixels[terminationLED] =
         digitalRead(StatusConfig::TERMINATION_SENSE_PIN) == StatusConfig::TERMINATION_ACTIVE_LEVEL ? white : off;
   }
+#ifdef PRODUCT_USB_CAN
+  pixels[pwrLED] = booting ? CRGB(ledBrightness, 0, ledBrightness) : blue;
+#else
   pixels[pwrLED] = booting ? CRGB(ledBrightness, 0, ledBrightness) : !vbattValid ? off :
       vbattVolts > StatusConfig::VEHICLE_POWER_THRESHOLD_VOLTS ? green : blue;
+#endif
   FastLED.show();
 }
 
@@ -498,6 +565,7 @@ void setTermination(bool enabled) {
       enabled ? StatusConfig::TERMINATION_ON_LEVEL : !StatusConfig::TERMINATION_ON_LEVEL);
 }
 
+#ifndef PRODUCT_USB_CAN
 ButtonEvent readButton(Button &button) {
   const unsigned long now = millis();
   const bool raw = digitalRead(button.pin) == LOW;
@@ -520,8 +588,17 @@ ButtonEvent readButton(Button &button) {
   }
   return BUTTON_NONE;
 }
+#endif
 
 void handleButtons() {
+#ifdef PRODUCT_USB_CAN
+  if (terminationButton.update(digitalRead(StatusConfig::BUTTON1_PIN) == LOW,
+      millis(), StatusConfig::BUTTON_DEBOUNCE_MS)) {
+    setTermination(!terminationEnabled);
+    EEPROM.update(terminationIndex, terminationEnabled);
+    updateStatusLEDs();
+  }
+#else
   if (savvyCAN) return;
   const ButtonEvent button1Event = readButton(button1);
   const ButtonEvent button2Event = readButton(button2);
@@ -574,8 +651,10 @@ void handleButtons() {
       updateStatusLEDs();
     }
   }
+#endif
 }
 
+#ifndef PRODUCT_USB_CAN
 bool isSDCardPresent() {
   return digitalRead(StatusConfig::SD_CARD_DETECT_PIN) == StatusConfig::SD_CARD_PRESENT_LEVEL;
 }
@@ -660,6 +739,7 @@ void serviceSD() {
   }
   sdLastServiceMillis = millis();
 }
+#endif
 
 void clearFilters(){
   CAN.end();
@@ -692,6 +772,7 @@ bool sendBridgeCAN(uint32_t identifier, bool extended, uint8_t length, const uin
   return CAN.write(frame) > 0;
 }
 
+#ifndef PRODUCT_USB_CAN
 // A CAN controller retransmits an unacknowledged frame until somebody acknowledges it. For an OBD2
 // request that would flood a bus running at another speed (or one nobody is on) with the same
 // frame, so a request still pending OBD2_TX_TIMEOUT_MS after it was queued is withdrawn.
@@ -817,15 +898,19 @@ void stopLogging() {
     finishLogSegment();
   }
 }
+#endif
 
 void enterBridgeMode() {
+#ifndef PRODUCT_USB_CAN
   loggingBeforeBridge = loggingEnabled;
   stopLogging();
   ++fileNum;
+#endif
   savvyCAN = true;
   slcanBegin();
 }
 
+#ifndef PRODUCT_USB_CAN
 void startLogging() {
   if (!loggingEnabled) {
     ++fileNum;
@@ -856,6 +941,7 @@ FormatChangeResult setLogFormat(LogFormat requested) {
   }
   return FormatChangeResult::Changed;
 }
+#endif
 
 void setFilters(){
   clearFilters();
@@ -980,13 +1066,17 @@ bool checkBlacklist(CanMsg msg){
   return listState == 0;
 }
 
-// Log new CAN message to the char buffer
+// Drain received CAN messages for logging or the USB bridge.
 void logCAN(){
+#ifndef PRODUCT_USB_CAN
   const unsigned long drainStarted = micros();
+#endif
   for (unsigned int drained = 0; drained < 32; ++drained) {
+#ifndef PRODUCT_USB_CAN
     if (drainingStoppedFrames && stoppedFramesRemaining == 0) break;
     if (receiveMustWait(loggingEnabled, drainingStoppedFrames, savvyCAN, sdReady,
         logQueue.size(), BUFFER_SIZE)) break;
+#endif
     noInterrupts();
     if (!CAN.available()) {
       interrupts();
@@ -994,11 +1084,14 @@ void logCAN(){
     }
     CanMsg const MSG = CAN.read();
     interrupts();
+#ifndef PRODUCT_USB_CAN
     if (drainingStoppedFrames) --stoppedFramesRemaining;
+#endif
     lastCANReceiveMillis = millis();
     canMessageReceived = true;
     ++canFramesReceived;
     canLastReceivedId = MSG.isExtendedId() ? (MSG.getExtendedId() | 0x80000000u) : MSG.getStandardId();
+#ifndef PRODUCT_USB_CAN
     serviceObd2FlowControl(MSG);
 
     bool filterPass = true;
@@ -1021,16 +1114,19 @@ void logCAN(){
       }
       bufferIndex = logQueue.size();
       if (logQueue.size() > sdQueueHighWater) sdQueueHighWater = logQueue.size();
-    } else if (savvyCAN){
-      if (slcanCanRead()) {
-        slcanReceive(MSG.isExtendedId() ? MSG.getExtendedId() : MSG.getStandardId(),
-            MSG.isExtendedId(), MSG.data_length, MSG.data);
-      }
+    }
+#endif
+    if (slcanCanRead()) {
+      slcanReceive(MSG.isExtendedId() ? MSG.getExtendedId() : MSG.getStandardId(),
+          MSG.isExtendedId(), MSG.data_length, MSG.data);
     }
   }
+#ifndef PRODUCT_USB_CAN
   canDrainTiming.record(micros() - drainStarted);
+#endif
 }
 
+#ifndef PRODUCT_USB_CAN
 bool syncLogSegment() {
   if (!checkSDCardPresent() || !sdReady) return false;
   const unsigned long started = micros();
@@ -1228,6 +1324,7 @@ void flushBufferToSD() {
   }
   if (logQueue.size() < BUFFER_SIZE) logBufferOverflow = false;
 }
+#endif
 
 // Receive data from the serial monitor bracketed by '<>'
 // Credit: https://forum.arduino.cc/t/serial-input-basics-updated/382007

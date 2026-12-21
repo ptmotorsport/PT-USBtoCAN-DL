@@ -21,7 +21,42 @@ Thank you for your support! We greatly appreciate you spreading the word about o
 Thank you to Tessa who started this project in both hardware and firmware while she was interning at PT Motorsport Au
 
 
+## Product builds
+
+The same PCB supports two products. Select the matching PlatformIO environment
+before building or uploading:
+
+| Product | Environment | Features |
+| --- | --- | --- |
+| USBtoCAN DL | `uno_r4_minima` (default) | SD logging, RTC, two-button menu and USB-to-CAN |
+| USBtoCAN | `usb_to_can` | USB-to-CAN, one-button termination control; no SD, RTC or menu |
+
+For example, `pio run -e usb_to_can` builds the USBtoCAN firmware and
+`pio run -e usb_to_can -t upload --upload-port COM7` uploads it. Use the
+appropriate port for the connected device. The other `uno_r4_minima_*`
+environments are experimental logger builds, not USBtoCAN builds.
+
+On USBtoCAN, press SW1 to toggle termination, including while using SLCAN.
+The debounced press changes the setting once even when held. The setting is
+saved in EEPROM and restored at startup; uninitialized EEPROM defaults to off.
+The five LEDs remain in the physical chain:
+
+| LED | USBtoCAN function |
+| --- | --- |
+| 1 | Termination: white when enabled, off otherwise |
+| 2 | Off (hidden by case) |
+| 3 | Power: blue while running (purple during startup) |
+| 4 | Off (hidden by case) |
+| 5 | CAN: red for initialization/error, green for recent reception, blue when idle |
+
+The USBtoCAN has no vehicle-power sensing; its power LED does not measure the
+supply. The USBtoCAN build does not initialize or use the SD card or RTC. The SLCAN
+protocol and connection procedure below apply to both products. The logging,
+SD, RTC, OBD2 polling and button-menu sections describe the DL product only.
+
 ## Digital Pin Assignments
+
+These assignments describe the DL; the USBtoCAN omits SD card and Button 2 hardware.
 
 | Arduino pin | MCU pin | Function |
 | --- | --- | --- |
@@ -35,6 +70,8 @@ Thank you to Tessa who started this project in both hardware and firmware while 
 | D10 | P112 | SD card chip select |
 
 ## Status LEDs
+
+This section describes the DL LED layout. See Product builds above for USBtoCAN.
 
 LED numbering follows the physical chain, starting with LED 1 at pixel index 0.
 The five WS2812-compatible LEDs use FastLED on pin D2 with GRB color order.
@@ -64,7 +101,7 @@ The analog pin assignments are:
 | A2 | P001 | Analog AV2 |
 | A3 | P002 | Analog AV2 |
 
-Only VBATT is currently sampled by the firmware. It is read from A0 / P014 /
+On the DL, only VBATT is currently sampled by the firmware. It is read from A0 / P014 /
 AN009 using the Renesas FSP ADC driver. The divider maps 30 V battery voltage
 to 5 V ADC voltage (6:1 ratio). Conversion uses a 12-bit ADC and nominal
 5 V AVCC reference: `VBATT = ADC_count * 30 / 4095`. Adjust
@@ -406,8 +443,8 @@ or CRLF line endings. Individual SD operations remain synchronous.
 ## USB to CAN (SLCAN)
 
 Connect SavvyCAN using its LAWICEL/SLCAN driver: its `C`, `S0`-`S8`, `O`
-initialization sequence automatically drains/closes the SD segment and hands
-the serial port exclusively to the adapter. No CLI command is required.
+initialization sequence hands the serial port exclusively to the adapter. On
+the DL it also drains/closes the SD segment. No CLI command is required.
 `SAVVYCAN` remains an optional manual service command. Idle CLI banner, prompt
 and character echo are suppressed to keep connection detection quiet; human
 commands such as `HELP` and `SD` still return responses. There is no CLI
@@ -420,8 +457,8 @@ selects 500 kbps and opens the channel. Success replies are CR; transmission
 acceptance replies are `z`/`Z` plus CR. Failed commands return BEL. Transmission
 acknowledgment means the CAN driver accepted the request, not proven bus delivery.
 
-Close with `C`, then send `EXIT` to return to the CLI. The previous logging
-enabled/stopped state is restored. Disconnecting USB does not exit adapter mode;
+Close with `C`, then send `EXIT` to return to the CLI. On the DL the previous
+logging enabled/stopped state is restored. Disconnecting USB does not exit adapter mode;
 reconnect and close/exit explicitly, or reset. No SD health checks/writes run in
 adapter mode. A fixed 1024-byte output queue drops frames rather than blocking
 on a slow host, reserves room for command replies, and reports sticky receive
@@ -622,7 +659,7 @@ contributors, licensed under CC BY-SA 4.0
 Native C++11 tests in `test/` cover CSV and binary batching, filename creation,
 format persistence, receive flow, ring ordering/overflow, numeric filter
 matching, bounded console output, SLCAN parsing/formatting, mocked USB/CAN
-bridge lifecycle, SD card reinsertion settling, OBD2 PID request framing and
+bridge lifecycle, button debouncing, SD card reinsertion settling, OBD2 PID request framing and
 polling cadence, and generic-mode discovery with its steady retries for a silent vehicle.
 Compile each `*_test.cpp` independently with
 `g++ -std=c++11 -Wall -Wextra -Werror -Iinclude`; the USB connection test also
@@ -645,11 +682,12 @@ dips or ripple, along with common ground, SPI signal levels and decoupling.
 
 ## Prebuilt Firmware Releases
 
-Pushing a `vMAJOR.MINOR.PATCH` tag builds the default `uno_r4_minima` firmware
-with GitHub Actions and publishes a GitHub Release with a versioned `.bin`
-firmware image. Release notes are taken from the annotated tag message. To build
-an existing tag, run **Build and Release Firmware** from the Actions page and
-enter its tag name.
+Pushing a version tag such as `v0.0.1` or `V0.0.1b` builds both product
+environments and publishes their versioned `.bin` files in one GitHub Release:
+`PT-USB2CAN-DL-<version>.bin` for the data logger and `PT-USB2CAN-<version>.bin`
+for the USBtoCAN adapter. Release notes are taken from the annotated tag
+message. To rebuild an existing tag that contains both environments, run
+**Build and Release Firmware** from the Actions page and enter its tag name.
 
 ## Licence
 Copyright (c) 2026 - PT Motorsport AU Pty Ltd

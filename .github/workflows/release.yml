@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+      - 'V*'
       - '[0-9]*'
   workflow_dispatch:
     inputs:
@@ -23,7 +24,7 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          [[ "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
+          [[ "$RELEASE_TAG" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+[a-z]?$ ]] && git check-ref-format "refs/tags/$RELEASE_TAG"
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,30 +50,38 @@ jobs:
         run: pip install platformio
 
       - name: Build firmware
-        run: platformio run -e uno_r4_minima
+        run: platformio run -e uno_r4_minima -e usb_to_can
 
-      - name: Rename binary with version tag
+      - name: Prepare firmware images
         run: |
-          binary=".pio/build/uno_r4_minima/firmware.bin"
-          if [[ ! -s "$binary" ]]; then
-            echo "::error::Expected firmware binary at $binary"
-            exit 1
-          fi
-          cp -- "$binary" "PT-USB2CAN-DL-${RELEASE_TAG}.bin"
-          echo "BIN_NAME=PT-USB2CAN-DL-${RELEASE_TAG}.bin" >> "$GITHUB_ENV"
+          for product in "USB2CAN-DL:uno_r4_minima" "USB2CAN:usb_to_can"; do
+            name="${product%%:*}"
+            environment="${product#*:}"
+            binary=".pio/build/${environment}/firmware.bin"
+            if [[ ! -s "$binary" ]]; then
+              echo "::error::Expected firmware binary at $binary"
+              exit 1
+            fi
+            cp -- "$binary" "PT-${name}-${RELEASE_TAG}.bin"
+          done
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: PT Motorsport USB2CAN-DL Firmware ${{ env.RELEASE_TAG }}
+          name: PT Motorsport USBtoCAN Firmware ${{ env.RELEASE_TAG }}
           body: |
-            ## PT Motorsport USB2CAN-DL Firmware ${{ env.RELEASE_TAG }}
+            ## PT Motorsport USBtoCAN Firmware ${{ env.RELEASE_TAG }}
 
             ${{ steps.release_notes.outputs.notes }}
 
-            ### Firmware image
-            The attached `.bin` is built for the Arduino Uno R4 Minima from this tag.
-          files: ${{ env.BIN_NAME }}
+            ### Firmware images
+            - `PT-USB2CAN-DL-${{ env.RELEASE_TAG }}.bin`: USBtoCAN DL data logger.
+            - `PT-USB2CAN-${{ env.RELEASE_TAG }}.bin`: USBtoCAN adapter without SD or RTC.
+
+            Both images target the Arduino Uno R4 Minima.
+          files: |
+            PT-USB2CAN-DL-${{ env.RELEASE_TAG }}.bin
+            PT-USB2CAN-${{ env.RELEASE_TAG }}.bin
           draft: false
           prerelease: false
